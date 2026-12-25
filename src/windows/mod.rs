@@ -375,13 +375,18 @@ unsafe fn add_tray_icon(window: HWND) {
 
 unsafe fn tray_data(window: HWND) -> NOTIFYICONDATAW {
     let mut tip = Text::new();
-    for (index, (row, value)) in ROWS.iter().zip(APP.reading.get()).enumerate() {
-        if index > 0 {
-            tip.push("\n");
+    if APP.reading.get() == [None; ROWS.len()] {
+        // Windows keeps the first text as the icon's name, so it must not be a reading.
+        tip.push("Hestia");
+    } else {
+        for (index, (row, value)) in ROWS.iter().zip(APP.reading.get()).enumerate() {
+            if index > 0 {
+                tip.push("\n");
+            }
+            tip.push(row.label);
+            tip.push(" ");
+            tip.push_value(value, row.unit);
         }
-        tip.push(row.label);
-        tip.push(" ");
-        tip.push_value(value, row.unit);
     }
 
     let mut data: NOTIFYICONDATAW = unsafe { zeroed() };

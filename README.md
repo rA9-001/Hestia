@@ -62,7 +62,8 @@ How it gets there:
 
 The same window over X11, which also works on Wayland desktops through XWayland. There is no
 tray icon; minimise the window instead, and it stops measuring. GPU values need an NVIDIA card
-with the proprietary driver or an AMD card with `amdgpu`; others show `-`.
+with the proprietary driver or an AMD card with `amdgpu`; others show `-`. NVIDIA's own library adds
+about 20 MB of memory there; without it Hestia needs under 1 MB.
 
 ## Building
 
