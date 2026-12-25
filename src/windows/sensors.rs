@@ -1,16 +1,19 @@
-//! Memory from the kernel, GPU load and temperature from the graphics kernel.
+//! CPU and memory load from the kernel, GPU load and temperature from the
+//! graphics kernel.
 //!
-//! These are the calls behind Task Manager's GPU page. They work with every
+//! The GPU calls are those behind Task Manager's GPU page. They work with every
 //! vendor's driver and need no helper process, service or extra DLL.
 
 use core::mem::{size_of, zeroed};
 
 use windows_sys::Wdk::Graphics::Direct3D::*;
-use windows_sys::Win32::Foundation::LUID;
+use windows_sys::Win32::Foundation::{FILETIME, LUID};
 use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+use windows_sys::Win32::System::Threading::GetSystemTimes;
 
-use crate::reading::{Reading, percent};
+use super::cpu_temperature::CpuTemperature;
+use crate::reading::{Counter, Reading, Values};
 
 const MAX_ADAPTERS: usize = 16;
 const MAX_ENGINES: usize = 64;
@@ -22,24 +25,42 @@ const RENDER_SUPPORTED: u32 = 1 << 0;
 const SOFTWARE_DEVICE: u32 = 1 << 2;
 
 pub struct Sensors {
+    cpu: Counter,
+    cpu_temperature: Option<CpuTemperature>,
     gpu: Option<Gpu>,
 }
 
 impl Sensors {
     pub const fn new() -> Self {
-        Self { gpu: None }
+        Self {
+            cpu: Counter::new(),
+            cpu_temperature: None,
+            gpu: None,
+        }
     }
 
-    /// Forgets the time before now, so that a pause does not count as GPU load.
+    /// Returns whether the CPU temperature is available from now on.
+    pub fn open_cpu_temperature(&mut self) -> bool {
+        self.cpu_temperature = CpuTemperature::open();
+        self.cpu_temperature.is_some()
+    }
+
+    /// Forgets the time before now, so that a pause does not count as load.
     pub fn restart(&mut self) {
+        cpu_load(&mut self.cpu);
         match &mut self.gpu {
             Some(gpu) => gpu.restart(),
             None => self.gpu = Gpu::open(),
         }
     }
 
-    /// GPU load is the average since the previous call.
+    /// CPU and GPU load are averages since the previous call.
     pub fn read(&mut self) -> Reading {
+        let cpu = Values {
+            load: cpu_load(&mut self.cpu),
+            temperature: self.cpu_temperature.as_ref().and_then(CpuTemperature::read),
+        };
+
         if self.gpu.is_none() {
             self.gpu = Gpu::open();
         }
@@ -48,8 +69,32 @@ impl Sensors {
             // The driver was updated or restarted: look for the GPU again next time.
             self.gpu = None;
         }
-        [memory(), load, self.gpu.as_ref().and_then(Gpu::temperature)]
+        let gpu = Values {
+            load,
+            temperature: self.gpu.as_ref().and_then(Gpu::temperature),
+        };
+
+        let ram = Values {
+            load: memory(),
+            temperature: None,
+        };
+        [cpu, gpu, ram]
     }
+}
+
+fn cpu_load(counter: &mut Counter) -> Option<u8> {
+    let zero = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let (mut idle, mut kernel, mut user) = (zero, zero, zero);
+    if unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) } == 0 {
+        return None;
+    }
+    let ticks = |time: FILETIME| (time.dwHighDateTime as u64) << 32 | time.dwLowDateTime as u64;
+    // Windows counts idle time as kernel time.
+    let total = ticks(kernel) + ticks(user);
+    Some(counter.update(total.saturating_sub(ticks(idle)), total))
 }
 
 fn memory() -> Option<u8> {
@@ -81,9 +126,7 @@ struct Gpu {
 /// 3D, compute, copy, video decode and so on. The first one is 3D.
 #[derive(Clone, Copy)]
 struct Engine {
-    /// Total time this engine has been working.
-    busy: u64,
-    read_at: u64,
+    counter: Counter,
     load: u8,
 }
 
@@ -121,8 +164,7 @@ impl Gpu {
                 luid: adapter.AdapterLuid,
                 engine_count: 0,
                 engines: [Engine {
-                    busy: 0,
-                    read_at: 0,
+                    counter: Counter::new(),
                     load: 0,
                 }; MAX_ENGINES],
                 turn: 0,
@@ -158,15 +200,8 @@ impl Gpu {
     fn read_engine(&mut self, index: usize) -> Option<()> {
         let node = self.statistics(D3DKMT_QUERYSTATISTICS_NODE, index as u32)?;
         let busy = unsafe { node.NodeInformation.GlobalInformation.RunningTime } as u64;
-        let read_at = now();
         let engine = &mut self.engines[index];
-        let worked = busy.saturating_sub(engine.busy);
-        let load = percent(worked, read_at.saturating_sub(engine.read_at));
-        *engine = Engine {
-            busy,
-            read_at,
-            load,
-        };
+        engine.load = engine.counter.update(busy, now());
         Some(())
     }
 

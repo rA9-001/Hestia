@@ -14,19 +14,23 @@ use x11rb::protocol::xproto::*;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
-use crate::reading::{ROWS, Reading, Text};
+use crate::reading::{CELSIUS, HOT_TEMPERATURE, PERCENT, ROWS, Reading, Text, Values};
 use sensors::Sensors;
 
 const INTERVAL: Duration = Duration::from_secs(1);
+/// Load is measured between two readings; after a pause this is the second one.
+const FIRST_INTERVAL: Duration = Duration::from_millis(250);
 
-const WIDTH: u16 = 208;
+const WIDTH: u16 = 244;
 const HEIGHT: u16 = ROW_HEIGHT * ROWS.len() as u16 + 2 * MARGIN_Y;
 const MARGIN_X: i16 = 14;
 const MARGIN_Y: u16 = 9;
 const ROW_HEIGHT: u16 = 22;
-const BAR_LEFT: i16 = 54;
-const BAR_WIDTH: u16 = 90;
+const BAR_LEFT: i16 = 50;
+const BAR_WIDTH: u16 = 84;
 const BAR_HEIGHT: u16 = 4;
+/// Right edge of the load column; the temperature column follows.
+const LOAD_RIGHT: i16 = 180;
 /// Every glyph of the font every X server has built in is this wide.
 const GLYPH_WIDTH: i16 = 6;
 /// Values are padded to this many characters, so a shorter one covers a longer one.
@@ -62,9 +66,10 @@ fn try_run() -> Result<(), Box<dyn Error>> {
     let window = create_window(&connection, &connection.setup().roots[screen], &atoms)?;
     let gc = create_gc(&connection, window)?;
 
-    let sensors = Sensors::new();
-    let mut reading = sensors.read();
-    let mut next = Instant::now() + INTERVAL;
+    let mut sensors = Sensors::new();
+    sensors.restart();
+    let mut reading = Reading::default();
+    let mut next = Instant::now() + FIRST_INTERVAL;
     let mut minimized = false;
     connection.map_window(window)?;
 
@@ -81,8 +86,13 @@ fn try_run() -> Result<(), Box<dyn Error>> {
                     let state = connection
                         .get_property(false, window, atoms.WM_STATE, AtomEnum::ANY, 0, 1)?
                         .reply()?;
+                    let was_minimized = minimized;
                     // 3 is IconicState.
                     minimized = state.value32().and_then(|mut v| v.next()) == Some(3);
+                    if was_minimized && !minimized {
+                        sensors.restart();
+                        next = Instant::now() + FIRST_INTERVAL;
+                    }
                 }
                 Event::ClientMessage(event)
                     if event.data.as_data32()[0] == atoms.WM_DELETE_WINDOW =>
@@ -185,27 +195,35 @@ fn draw(
     row: usize,
     reading: &Reading,
 ) -> Result<(), Box<dyn Error>> {
-    let (info, value) = (&ROWS[row], reading[row]);
+    let info = &ROWS[row];
+    let Values { load, temperature } = reading[row];
     let top = (MARGIN_Y + ROW_HEIGHT * row as u16) as i16;
-    let baseline = top + 15;
 
-    let mut label = Text::new();
-    label.push(info.label);
-    let mut number = Text::new();
-    number.push_value(value, info.unit);
-    let padding = VALUE_LENGTH.saturating_sub(number.units().len());
-    let mut number: Vec<u8> = number.units().iter().map(|&unit| unit as u8).collect();
-    number.splice(0..0, std::iter::repeat_n(b' ', padding));
-    let number_left = WIDTH as i16 - MARGIN_X - GLYPH_WIDTH * number.len() as i16;
+    let write = |text: &[u8], left: i16, color: u32| -> Result<(), Box<dyn Error>> {
+        connection.change_gc(gc, &ChangeGCAux::new().foreground(color))?;
+        connection.image_text8(window, gc, left, top + 15, text)?;
+        Ok(())
+    };
+    let write_value = |value, unit, right: i16, color| {
+        let mut text = Text::new();
+        text.push_value(value, unit);
+        let mut cell = [b' '; VALUE_LENGTH];
+        let start = VALUE_LENGTH.saturating_sub(text.units().len());
+        for (glyph, &unit) in cell[start..].iter_mut().zip(text.units()) {
+            *glyph = unit as u8;
+        }
+        write(&cell, right - GLYPH_WIDTH * VALUE_LENGTH as i16, color)
+    };
 
-    let color = |color| connection.change_gc(gc, &ChangeGCAux::new().foreground(color));
-    color(LABEL)?;
-    let label: Vec<u8> = label.units().iter().map(|&unit| unit as u8).collect();
-    connection.image_text8(window, gc, MARGIN_X, baseline, &label)?;
-    color(VALUE)?;
-    connection.image_text8(window, gc, number_left, baseline, &number)?;
+    write(info.label.as_bytes(), MARGIN_X, LABEL)?;
+    write_value(load, PERCENT, LOAD_RIGHT, VALUE)?;
+    if info.has_temperature {
+        let hot = temperature.is_some_and(|degrees| degrees >= HOT_TEMPERATURE);
+        let color = if hot { HOT } else { VALUE };
+        write_value(temperature, CELSIUS, WIDTH as i16 - MARGIN_X, color)?;
+    }
 
-    let level = value.unwrap_or(0);
+    let level = load.unwrap_or(0);
     let filled = BAR_WIDTH * u16::from(level.min(100)) / 100;
     let y = top + (ROW_HEIGHT - BAR_HEIGHT) as i16 / 2 + 1;
     let bar = |x, width| {
@@ -216,7 +234,8 @@ fn draw(
             height: BAR_HEIGHT,
         }]
     };
-    color(if level >= info.hot { HOT } else { EMBER })?;
+    let color = |color| connection.change_gc(gc, &ChangeGCAux::new().foreground(color));
+    color(if level >= info.hot_load { HOT } else { EMBER })?;
     connection.poly_fill_rectangle(window, gc, &bar(BAR_LEFT, filled))?;
     color(TRACK)?;
     let rest = bar(BAR_LEFT + filled as i16, BAR_WIDTH - filled);

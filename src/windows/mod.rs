@@ -1,25 +1,32 @@
 //! The window, the tray icon and the one timer that drives them.
 
+mod admin;
+mod cpu_temperature;
 mod sensors;
 
 #[cfg(not(test))]
 mod runtime;
 
 use core::cell::{Cell, RefCell};
-use core::mem::{size_of, zeroed};
+use core::ffi::c_void;
+use core::mem::{size_of, transmute, zeroed};
 use core::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Dwm::*;
 use windows_sys::Win32::Graphics::Gdi::*;
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::LibraryLoader::*;
 use windows_sys::Win32::System::Threading::*;
+use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
-use windows_sys::{core::PCWSTR, w};
+use windows_sys::core::{BOOL, HRESULT, PCWSTR};
+use windows_sys::{s, w};
 
-use crate::reading::{ROWS, Reading, Text};
+use crate::reading::{CELSIUS, HOT_TEMPERATURE, PERCENT, ROWS, Reading, Text, Values};
+use admin::Start;
+use cpu_temperature::CpuTemperature;
 use sensors::Sensors;
 
 const CLASS: PCWSTR = w!("Hestia");
@@ -43,16 +50,22 @@ const MENU_ON_TOP: usize = 2;
 const MENU_QUIT: usize = 3;
 
 // Layout in pixels at 100 % scaling.
-const WIDTH: i32 = 208;
+const WIDTH: i32 = 244;
 const HEIGHT: i32 = ROW_HEIGHT * ROWS.len() as i32 + 2 * MARGIN_Y;
 const MARGIN_X: i32 = 14;
 const MARGIN_Y: i32 = 9;
 const ROW_HEIGHT: i32 = 22;
-const BAR_LEFT: i32 = 54;
-const BAR_RIGHT: i32 = 144;
+const BAR_LEFT: i32 = 50;
+const BAR_RIGHT: i32 = 134;
 const BAR_HEIGHT: i32 = 4;
+/// Right edge of the load column; the temperature column follows.
+const LOAD_RIGHT: i32 = 180;
 const TEXT_HEIGHT: i32 = 15;
+const SHIELD_SIZE: i32 = 16;
 const SCREEN_GAP: i32 = 16;
+
+/// The row whose temperature may need administrator rights.
+const CPU: usize = 0;
 
 const BACKGROUND: COLORREF = rgb(24, 21, 19);
 const TRACK: COLORREF = rgb(56, 49, 44);
@@ -63,6 +76,16 @@ const HOT: COLORREF = rgb(235, 64, 52);
 
 const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     r as u32 | (g as u32) << 8 | (b as u32) << 16
+}
+
+/// What the temperature column of the CPU shows.
+#[derive(Clone, Copy, PartialEq)]
+enum CpuColumn {
+    Temperature,
+    /// The shield that starts Hestia as administrator.
+    Button,
+    /// Three dots while this process installs the driver.
+    Installing(HANDLE),
 }
 
 struct App {
@@ -77,14 +100,24 @@ struct App {
     interval: Cell<u32>,
     hover: Cell<u32>,
     taskbar_created: Cell<u32>,
+    cpu_column: Cell<CpuColumn>,
+    background: Cell<HBRUSH>,
+    shield: Cell<HICON>,
+    tooltip: Cell<HWND>,
+    pressed: Cell<bool>,
 }
 
 // SAFETY: only the one thread that owns the window ever touches it.
 unsafe impl Sync for App {}
 
+const NO_READING: Reading = [Values {
+    load: None,
+    temperature: None,
+}; ROWS.len()];
+
 static APP: App = App {
     sensors: RefCell::new(Sensors::new()),
-    reading: Cell::new([None; ROWS.len()]),
+    reading: Cell::new(NO_READING),
     dpi: Cell::new(96),
     font: Cell::new(null_mut()),
     icon: Cell::new(null_mut()),
@@ -93,15 +126,28 @@ static APP: App = App {
     interval: Cell::new(0),
     hover: Cell::new(0),
     taskbar_created: Cell::new(0),
+    cpu_column: Cell::new(CpuColumn::Temperature),
+    background: Cell::new(null_mut()),
+    shield: Cell::new(null_mut()),
+    tooltip: Cell::new(null_mut()),
+    pressed: Cell::new(false),
 };
 
 /// Runs until the user quits and returns the exit code.
 pub fn run() -> u32 {
     unsafe {
+        // Hestia can run as administrator, so never load a DLL from its own folder.
+        SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+
+        let started = admin::start();
+        let mut position = None;
         let running = FindWindowW(CLASS, null());
         if !running.is_null() {
-            PostMessageW(running, WM_SHOW, 0, 0);
-            return 0;
+            if started == Start::Normal {
+                PostMessageW(running, WM_SHOW, 0, 0);
+                return 0;
+            }
+            position = Some(replace(running));
         }
 
         prefer_efficiency();
@@ -113,7 +159,8 @@ pub fn run() -> u32 {
         class.lpfnWndProc = Some(window_proc);
         class.hInstance = instance;
         class.hCursor = LoadCursorW(null_mut(), IDC_ARROW);
-        class.hbrBackground = CreateSolidBrush(BACKGROUND);
+        APP.background.set(CreateSolidBrush(BACKGROUND));
+        class.hbrBackground = APP.background.get();
         class.lpszClassName = CLASS;
         RegisterClassExW(&class);
 
@@ -137,22 +184,67 @@ pub fn run() -> u32 {
             return 1;
         }
 
-        let corners = DWMWCP_ROUND;
-        DwmSetWindowAttribute(
-            window,
-            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
-            (&raw const corners).cast(),
-            size_of_val(&corners) as u32,
-        );
+        // Explorer and a second instance may have fewer rights than this one.
+        for message in [WM_TRAY, WM_SHOW, APP.taskbar_created.get()] {
+            ChangeWindowMessageFilterEx(window, message, MSGFLT_ALLOW, null_mut());
+        }
+
+        round_corners(window);
         set_dpi(GetDpiForWindow(window));
+        place(window, position);
         add_tray_icon(window);
+        if CpuTemperature::supported() && !APP.sensors.borrow_mut().open_cpu_temperature() {
+            APP.cpu_column.set(CpuColumn::Button);
+        }
         show(window);
+        let locked = APP.cpu_column.get() == CpuColumn::Button;
+        if locked && started == Start::ReplaceAndInstall && admin::is_admin() {
+            install_driver(window);
+        }
 
         let mut message: MSG = zeroed();
         while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
             DispatchMessageW(&message);
         }
         0
+    }
+}
+
+/// Closes the instance this one takes over from and returns where it was.
+unsafe fn replace(running: HWND) -> POINT {
+    unsafe {
+        let mut area: RECT = zeroed();
+        GetWindowRect(running, &mut area);
+        PostMessageW(running, WM_CLOSE, 0, 0);
+        for _ in 0..200 {
+            if FindWindowW(CLASS, null()).is_null() {
+                break;
+            }
+            Sleep(10);
+        }
+        POINT {
+            x: area.left,
+            y: area.top,
+        }
+    }
+}
+
+/// Loaded by hand because Windows would look for a dwmapi.dll next to the
+/// program first.
+unsafe fn round_corners(window: HWND) {
+    type SetAttribute = unsafe extern "system" fn(HWND, u32, *const c_void, u32) -> HRESULT;
+    unsafe {
+        let library = LoadLibraryExW(w!("dwmapi.dll"), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if let Some(function) = GetProcAddress(library, s!("DwmSetWindowAttribute")) {
+            let set_attribute: SetAttribute = transmute(function);
+            let corners = DWMWCP_ROUND;
+            set_attribute(
+                window,
+                DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                (&raw const corners).cast(),
+                size_of_val(&corners) as u32,
+            );
+        }
     }
 }
 
@@ -183,8 +275,13 @@ unsafe extern "system" fn window_proc(
         match message {
             WM_TIMER => tick(window),
             WM_PAINT => paint(window),
-            // The whole window is a title bar, so Windows handles dragging.
+            // All but the button is a title bar, so Windows handles dragging.
+            WM_NCHITTEST if on_button(window, lparam) => return HTCLIENT as LRESULT,
             WM_NCHITTEST => return HTCAPTION as LRESULT,
+            // Only the button gets these.
+            WM_MOUSEMOVE => add_tooltip(window),
+            WM_LBUTTONDOWN => APP.pressed.set(true),
+            WM_LBUTTONUP if APP.pressed.replace(false) => unlock(window),
             WM_NCLBUTTONDBLCLK => hide(window),
             WM_CONTEXTMENU => menu(window),
             WM_TRAY => match lparam as u32 {
@@ -206,6 +303,8 @@ unsafe extern "system" fn window_proc(
                 let flags = SWP_NOZORDER | SWP_NOACTIVATE;
                 SetWindowPos(window, null_mut(), to.left, to.top, width, height, flags);
                 InvalidateRect(window, null(), 1);
+                // The button moved; the next hover creates a new tooltip.
+                DestroyWindow(APP.tooltip.replace(null_mut()));
             }
             WM_DESTROY => {
                 Shell_NotifyIconW(NIM_DELETE, &tray_data(window));
@@ -242,6 +341,10 @@ unsafe fn tick(window: HWND) {
             return;
         }
 
+        if let CpuColumn::Installing(installer) = APP.cpu_column.get() {
+            check_installer(window, installer);
+        }
+
         let new = APP.sensors.borrow_mut().read();
         let old = APP.reading.replace(new);
         if APP.visible.get() {
@@ -263,9 +366,9 @@ unsafe fn tick(window: HWND) {
 
 unsafe fn show(window: HWND) {
     unsafe {
-        // Also covers a monitor that was unplugged while the window was hidden.
-        if MonitorFromWindow(window, MONITOR_DEFAULTTONULL).is_null() || !APP.visible.get() {
-            place(window);
+        // The monitor may have been unplugged while the window was hidden.
+        if MonitorFromWindow(window, MONITOR_DEFAULTTONULL).is_null() {
+            place(window, None);
         }
         if !APP.visible.replace(true) {
             start(window);
@@ -289,22 +392,20 @@ unsafe fn toggle(window: HWND) {
     }
 }
 
-/// Puts the window in the bottom right corner, above the tray.
-unsafe fn place(window: HWND) {
+/// Puts the window at `position`, by default in the bottom right corner above the tray.
+unsafe fn place(window: HWND, position: Option<POINT>) {
     unsafe {
-        let mut area: RECT = zeroed();
-        SystemParametersInfoW(SPI_GETWORKAREA, 0, (&raw mut area).cast(), 0);
         let (width, height, gap) = (scale(WIDTH), scale(HEIGHT), scale(SCREEN_GAP));
-        let (x, y) = (area.right - width - gap, area.bottom - height - gap);
-        SetWindowPos(
-            window,
-            null_mut(),
-            x,
-            y,
-            width,
-            height,
-            SWP_NOZORDER | SWP_NOACTIVATE,
-        );
+        let POINT { x, y } = position.unwrap_or_else(|| {
+            let mut area: RECT = zeroed();
+            SystemParametersInfoW(SPI_GETWORKAREA, 0, (&raw mut area).cast(), 0);
+            POINT {
+                x: area.right - width - gap,
+                y: area.bottom - height - gap,
+            }
+        });
+        let flags = SWP_NOZORDER | SWP_NOACTIVATE;
+        SetWindowPos(window, null_mut(), x, y, width, height, flags);
     }
 }
 
@@ -351,6 +452,177 @@ unsafe fn menu(window: HWND) {
     }
 }
 
+// CPU temperature
+
+/// The CPU's temperature column, which is also the top right corner.
+fn button_rect() -> RECT {
+    RECT {
+        left: scale(LOAD_RIGHT),
+        ..row_rect(CPU)
+    }
+}
+
+unsafe fn on_button(window: HWND, position: LPARAM) -> bool {
+    let mut point = POINT {
+        x: position as i16 as i32,
+        y: (position >> 16) as i16 as i32,
+    };
+    unsafe {
+        ScreenToClient(window, &mut point);
+        APP.cpu_column.get() == CpuColumn::Button && PtInRect(&button_rect(), point) != 0
+    }
+}
+
+unsafe fn set_cpu_column(window: HWND, column: CpuColumn) {
+    APP.cpu_column.set(column);
+    unsafe { InvalidateRect(window, &button_rect(), 1) };
+}
+
+/// Created on the first hover, so that nobody else pays for it.
+unsafe fn add_tooltip(window: HWND) {
+    type Init = unsafe extern "system" fn(*const INITCOMMONCONTROLSEX) -> BOOL;
+    unsafe {
+        if !APP.tooltip.get().is_null() {
+            return;
+        }
+        let library = LoadLibraryExW(w!("comctl32.dll"), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+        let Some(function) = GetProcAddress(library, s!("InitCommonControlsEx")) else {
+            return;
+        };
+        let init: Init = transmute(function);
+        init(&INITCOMMONCONTROLSEX {
+            dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+            dwICC: ICC_BAR_CLASSES,
+        });
+
+        let tooltip = CreateWindowExW(
+            WS_EX_TOPMOST,
+            TOOLTIPS_CLASSW,
+            null(),
+            WS_POPUP | TTS_ALWAYSTIP,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            window,
+            null_mut(),
+            null_mut(),
+            null(),
+        );
+        let mut tool: TTTOOLINFOW = zeroed();
+        tool.cbSize = size_of::<TTTOOLINFOW>() as u32;
+        tool.uFlags = TTF_SUBCLASS;
+        tool.hwnd = window;
+        tool.rect = button_rect();
+        tool.lpszText = w!("Start as administrator to show the CPU temperature").cast_mut();
+        SendMessageW(tooltip, TTM_ADDTOOLW, 0, (&raw const tool) as LPARAM);
+        APP.tooltip.set(tooltip);
+    }
+}
+
+/// Does whatever is still missing for the CPU temperature.
+unsafe fn unlock(window: HWND) {
+    unsafe {
+        let installed = cpu_temperature::driver_installed();
+        if !installed {
+            let answer = MessageBoxW(
+                window,
+                w!(
+                    "Windows only lets a driver read the CPU temperature. Hestia uses PawnIO for this, a small signed open-source driver, which is not installed yet.\n\nInstall it now? Windows downloads it and asks for administrator rights once."
+                ),
+                CLASS,
+                MB_YESNO | MB_ICONQUESTION,
+            );
+            if answer != IDYES {
+                return;
+            }
+        }
+
+        if !admin::is_admin() {
+            admin::restart(window, !installed);
+        } else if !installed {
+            install_driver(window);
+        } else if APP.sensors.borrow_mut().open_cpu_temperature() {
+            set_cpu_column(window, CpuColumn::Temperature);
+        } else {
+            report_no_access(window);
+        }
+    }
+}
+
+unsafe fn install_driver(window: HWND) {
+    unsafe {
+        match admin::install_driver(window) {
+            Some(installer) => set_cpu_column(window, CpuColumn::Installing(installer)),
+            None => suggest_download(window),
+        }
+    }
+}
+
+unsafe fn check_installer(window: HWND, installer: HANDLE) {
+    unsafe {
+        let finished = WaitForSingleObject(installer, 0) == WAIT_OBJECT_0;
+        let available = APP.sensors.borrow_mut().open_cpu_temperature();
+        if available || finished {
+            CloseHandle(installer);
+            let column = if available {
+                CpuColumn::Temperature
+            } else {
+                CpuColumn::Button
+            };
+            set_cpu_column(window, column);
+        }
+        if finished && !available {
+            if cpu_temperature::driver_installed() {
+                report_no_access(window);
+            } else {
+                suggest_download(window);
+            }
+        }
+    }
+}
+
+unsafe fn report_no_access(window: HWND) {
+    let text = w!("PawnIO is installed but did not give access to the CPU temperature.");
+    unsafe { MessageBoxW(window, text, CLASS, MB_OK | MB_ICONWARNING) };
+}
+
+unsafe fn suggest_download(window: HWND) {
+    unsafe {
+        let answer = MessageBoxW(
+            window,
+            w!(
+                "PawnIO could not be installed automatically.\n\nOpen its download page? After installing it, click the shield again."
+            ),
+            CLASS,
+            MB_YESNO | MB_ICONWARNING,
+        );
+        if answer == IDYES {
+            admin::open_driver_page(window);
+        }
+    }
+}
+
+unsafe fn draw_shield(dc: HDC) {
+    unsafe {
+        let row = row_rect(CPU);
+        let size = scale(SHIELD_SIZE);
+        if APP.shield.get().is_null() {
+            // SHGetStockIconInfo would do the same for almost 2 MB of memory.
+            let flags = LR_SHARED;
+            let shield = LoadImageW(null_mut(), IDI_SHIELD, IMAGE_ICON, size, size, flags);
+            APP.shield.set(shield);
+        }
+        let (x, y) = (
+            scale(WIDTH - MARGIN_X) - size,
+            (row.top + row.bottom - size) / 2,
+        );
+        // With a brush, icon and background are drawn in one step.
+        let brush = APP.background.get();
+        DrawIconEx(dc, x, y, APP.shield.get(), size, size, 0, brush, DI_NORMAL);
+    }
+}
+
 // Tray
 
 unsafe fn add_tray_icon(window: HWND) {
@@ -375,17 +647,21 @@ unsafe fn add_tray_icon(window: HWND) {
 
 unsafe fn tray_data(window: HWND) -> NOTIFYICONDATAW {
     let mut tip = Text::new();
-    if APP.reading.get() == [None; ROWS.len()] {
+    if APP.reading.get() == NO_READING {
         // Windows keeps the first text as the icon's name, so it must not be a reading.
         tip.push("Hestia");
     } else {
-        for (index, (row, value)) in ROWS.iter().zip(APP.reading.get()).enumerate() {
+        for (index, (row, values)) in ROWS.iter().zip(APP.reading.get()).enumerate() {
             if index > 0 {
                 tip.push("\n");
             }
             tip.push(row.label);
             tip.push(" ");
-            tip.push_value(value, row.unit);
+            tip.push_value(values.load, PERCENT);
+            if values.temperature.is_some() {
+                tip.push(" ");
+                tip.push_value(values.temperature, CELSIUS);
+            }
         }
     }
 
@@ -464,16 +740,37 @@ unsafe fn paint(window: HWND) {
             };
             draw_text(dc, &label, label.left, TA_LEFT, LABEL, &text);
 
+            let Values { load, temperature } = reading[index];
             let mut text = Text::new();
-            text.push_value(reading[index], row.unit);
-            let value = RECT {
+            text.push_value(load, PERCENT);
+            let cell = RECT {
                 left: scale(BAR_RIGHT),
-                right: scale(WIDTH - MARGIN_X),
+                right: scale(LOAD_RIGHT),
                 ..area
             };
-            draw_text(dc, &value, value.right, TA_RIGHT, VALUE, &text);
+            draw_text(dc, &cell, cell.right, TA_RIGHT, VALUE, &text);
 
-            let level = reading[index].unwrap_or(0);
+            let column = APP.cpu_column.get();
+            if index == CPU && column == CpuColumn::Button {
+                draw_shield(dc);
+            } else if row.has_temperature {
+                let mut text = Text::new();
+                if index == CPU && column != CpuColumn::Temperature {
+                    text.push("...");
+                } else {
+                    text.push_value(temperature, CELSIUS);
+                }
+                let cell = RECT {
+                    left: scale(LOAD_RIGHT),
+                    right: scale(WIDTH - MARGIN_X),
+                    ..area
+                };
+                let hot = temperature.is_some_and(|degrees| degrees >= HOT_TEMPERATURE);
+                let color = if hot { HOT } else { VALUE };
+                draw_text(dc, &cell, cell.right, TA_RIGHT, color, &text);
+            }
+
+            let level = load.unwrap_or(0);
             let (left, right) = (scale(BAR_LEFT), scale(BAR_RIGHT));
             let split = left + (right - left) * level.min(100) as i32 / 100;
             let height = scale(BAR_HEIGHT);
@@ -484,7 +781,7 @@ unsafe fn paint(window: HWND) {
                 right,
                 bottom: top + height,
             };
-            let color = if level >= row.hot { HOT } else { EMBER };
+            let color = if level >= row.hot_load { HOT } else { EMBER };
             fill(
                 dc,
                 &RECT {

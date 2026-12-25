@@ -1,4 +1,4 @@
-//! Hestia: live RAM, GPU and temperature in one tiny native window.
+//! Hestia: live CPU, GPU and RAM load and temperatures in one tiny native window.
 
 // On Windows there is no standard library and no C runtime, only system DLLs.
 #![cfg_attr(all(windows, not(test)), no_std, no_main)]

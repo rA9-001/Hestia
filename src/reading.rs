@@ -1,33 +1,71 @@
 //! What is shown, independent of how it is measured or drawn.
 
-/// One value per entry in [`ROWS`]; `None` when the system does not report it.
-pub type Reading = [Option<u8>; ROWS.len()];
+/// One entry per row of the window, in the order of [`ROWS`].
+pub type Reading = [Values; ROWS.len()];
+
+/// `None` when the system does not report a value.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub struct Values {
+    /// In percent.
+    pub load: Option<u8>,
+    /// In degrees Celsius.
+    pub temperature: Option<u8>,
+}
 
 pub struct Row {
     pub label: &'static str,
-    pub unit: &'static str,
-    /// From this value on, the bar turns red.
-    pub hot: u8,
+    pub has_temperature: bool,
+    /// From this load on, the bar turns red.
+    pub hot_load: u8,
 }
 
-/// A GPU at 100 % is doing its job, so only memory and temperature can run hot.
+/// A processor at 100 % is doing its job, so only full memory is worth a warning.
 pub const ROWS: [Row; 3] = [
     Row {
-        label: "RAM",
-        unit: " %",
-        hot: 90,
+        label: "CPU",
+        has_temperature: true,
+        hot_load: u8::MAX,
     },
     Row {
         label: "GPU",
-        unit: " %",
-        hot: u8::MAX,
+        has_temperature: true,
+        hot_load: u8::MAX,
     },
     Row {
-        label: "Temp",
-        unit: " °C",
-        hot: 85,
+        label: "RAM",
+        has_temperature: false,
+        hot_load: 90,
     },
 ];
+
+/// From this temperature on, the number turns red.
+pub const HOT_TEMPERATURE: u8 = 85;
+
+pub const PERCENT: &str = " %";
+pub const CELSIUS: &str = " °C";
+
+/// Turns two counters that only ever grow into the load between two readings.
+#[derive(Clone, Copy)]
+pub struct Counter {
+    busy: u64,
+    total: u64,
+}
+
+impl Counter {
+    pub const fn new() -> Self {
+        Self { busy: 0, total: 0 }
+    }
+
+    /// Returns the load since the previous call.
+    pub fn update(&mut self, busy: u64, total: u64) -> u8 {
+        let load = percent(
+            busy.saturating_sub(self.busy),
+            total.saturating_sub(self.total),
+        );
+        *self = Self { busy, total };
+        load
+    }
+}
 
 /// `part` of `whole` in percent, rounded and capped at 100.
 pub fn percent(part: u64, whole: u64) -> u8 {
@@ -104,6 +142,16 @@ mod tests {
         assert_eq!(percent(7, 5), 100);
         assert_eq!(percent(5, 0), 0);
         assert_eq!(percent(u64::MAX, u64::MAX), 1);
+    }
+
+    #[test]
+    fn counter_reports_only_the_time_since_the_last_update() {
+        let mut counter = Counter::new();
+        counter.update(500, 1000);
+        assert_eq!(counter.update(525, 1100), 25);
+        assert_eq!(counter.update(525, 1200), 0);
+        // A counter that went backwards must not turn into a huge load.
+        assert_eq!(counter.update(0, 1300), 0);
     }
 
     #[test]

@@ -13,6 +13,7 @@ unsafe extern "C" {
     fn memmove(to: *mut c_void, from: *const c_void, count: usize) -> *mut c_void;
     fn memset(to: *mut c_void, value: i32, count: usize) -> *mut c_void;
     fn memcmp(a: *const c_void, b: *const c_void, count: usize) -> i32;
+    fn wcslen(text: *const u16) -> usize;
 }
 
 /// The name the linker looks for as the entry point.
