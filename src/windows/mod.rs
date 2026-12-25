@@ -3,6 +3,8 @@
 mod admin;
 mod cpu_temperature;
 mod library;
+mod look;
+mod painter;
 mod sensors;
 
 #[cfg(not(test))]
@@ -28,10 +30,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{BOOL, HRESULT, PCWSTR};
 use windows_sys::{s, w};
 
-use crate::reading::{CELSIUS, HOT_TEMPERATURE, PERCENT, ROWS, Reading, Row, Text, Values};
+use crate::reading::{CELSIUS, PERCENT, ROWS, Reading, Text, Values};
 use admin::Start;
 use cpu_temperature::CpuTemperature;
 use library::Library;
+use look::{ACCENTS, BACKGROUNDS, Look, OPACITIES, SIZES, THEMES, Theme, rgb};
+use painter::{Column, Curve, Painter};
 use sensors::Sensors;
 
 const CLASS: PCWSTR = w!("Hestia");
@@ -53,35 +57,18 @@ const HOVER_READINGS: u32 = 4;
 const MENU_TOGGLE: usize = 1;
 const MENU_ON_TOP: usize = 2;
 const MENU_QUIT: usize = 3;
+// Each of these is the first of a whole table.
+const MENU_THEME: usize = 100;
+const MENU_ACCENT: usize = 200;
+const MENU_BACKGROUND: usize = 300;
+const MENU_OPACITY: usize = 400;
+const MENU_SIZE: usize = 500;
 
-// Layout in pixels at 100 % scaling.
-const WIDTH: i32 = 244;
-const HEIGHT: i32 = ROW_HEIGHT * ROWS.len() as i32 + 2 * MARGIN_Y;
-const MARGIN_X: i32 = 14;
-const MARGIN_Y: i32 = 9;
-const ROW_HEIGHT: i32 = 22;
-const BAR_LEFT: i32 = 50;
-const BAR_RIGHT: i32 = 134;
-const BAR_HEIGHT: i32 = 4;
-/// Right edge of the load column; the temperature column follows.
-const LOAD_RIGHT: i32 = 180;
-const TEXT_HEIGHT: i32 = 15;
-const SHIELD_SIZE: i32 = 16;
+/// Distance to the edges of the screen at 100 % scaling.
 const SCREEN_GAP: i32 = 16;
 
 /// The row whose temperature may need administrator rights.
 const CPU: usize = 0;
-
-const BACKGROUND: COLORREF = rgb(24, 21, 19);
-const TRACK: COLORREF = rgb(56, 49, 44);
-const LABEL: COLORREF = rgb(163, 152, 143);
-const VALUE: COLORREF = rgb(240, 234, 228);
-const EMBER: COLORREF = rgb(242, 125, 48);
-const HOT: COLORREF = rgb(235, 64, 52);
-
-const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
-    r as u32 | (g as u32) << 8 | (b as u32) << 16
-}
 
 /// What the temperature column of the CPU shows.
 #[derive(Clone, Copy, PartialEq)]
@@ -96,10 +83,10 @@ enum CpuColumn {
 struct App {
     sensors: RefCell<Sensors>,
     reading: Cell<Reading>,
-    /// Belongs to the window for good and always has the font selected.
+    /// Belongs to the window for good.
     dc: Cell<HDC>,
-    dpi: Cell<i32>,
-    font: Cell<HFONT>,
+    painter: RefCell<Painter>,
+    curves: Cell<[Curve; ROWS.len()]>,
     icon: Cell<HICON>,
     visible: Cell<bool>,
     display_on: Cell<bool>,
@@ -109,8 +96,6 @@ struct App {
     hover: Cell<u32>,
     taskbar_created: Cell<u32>,
     cpu_column: Cell<CpuColumn>,
-    background: Cell<HBRUSH>,
-    shield: Cell<HICON>,
     tooltip: Cell<HWND>,
     pressed: Cell<bool>,
 }
@@ -127,8 +112,8 @@ static APP: App = App {
     sensors: RefCell::new(Sensors::new()),
     reading: Cell::new(NO_READING),
     dc: Cell::new(null_mut()),
-    dpi: Cell::new(96),
-    font: Cell::new(null_mut()),
+    painter: RefCell::new(Painter::new()),
+    curves: Cell::new([Curve::new(); ROWS.len()]),
     icon: Cell::new(null_mut()),
     visible: Cell::new(false),
     display_on: Cell::new(true),
@@ -137,8 +122,6 @@ static APP: App = App {
     hover: Cell::new(0),
     taskbar_created: Cell::new(0),
     cpu_column: Cell::new(CpuColumn::Temperature),
-    background: Cell::new(null_mut()),
-    shield: Cell::new(null_mut()),
     tooltip: Cell::new(null_mut()),
     pressed: Cell::new(false),
 };
@@ -169,8 +152,6 @@ pub fn run() -> u32 {
         class.lpfnWndProc = Some(window_proc);
         class.hInstance = instance;
         class.hCursor = LoadCursorW(null_mut(), IDC_ARROW);
-        APP.background.set(CreateSolidBrush(BACKGROUND));
-        class.hbrBackground = APP.background.get();
         class.lpszClassName = CLASS;
         RegisterClassExW(&class);
 
@@ -203,8 +184,7 @@ pub fn run() -> u32 {
         RegisterPowerSettingNotification(window, display, DEVICE_NOTIFY_WINDOW_HANDLE);
 
         APP.dc.set(GetDC(window));
-        round_corners(window);
-        set_dpi(GetDpiForWindow(window));
+        set_look(window, Look::load(), GetDpiForWindow(window));
         place(window, position);
         add_tray_icon(window);
         if CpuTemperature::supported() && !APP.sensors.borrow_mut().open_cpu_temperature() {
@@ -239,23 +219,6 @@ unsafe fn replace(running: HWND) -> POINT {
         POINT {
             x: area.left,
             y: area.top,
-        }
-    }
-}
-
-unsafe fn round_corners(window: HWND) {
-    type SetAttribute = unsafe extern "system" fn(HWND, u32, *const c_void, u32) -> HRESULT;
-    let dwm = Library::load(w!("dwmapi.dll"));
-    unsafe {
-        let function: Option<SetAttribute> = dwm.function(s!("DwmSetWindowAttribute"));
-        if let Some(set_attribute) = function {
-            let corners = DWMWCP_ROUND;
-            set_attribute(
-                window,
-                DWMWA_WINDOW_CORNER_PREFERENCE as u32,
-                (&raw const corners).cast(),
-                size_of_val(&corners) as u32,
-            );
         }
     }
 }
@@ -327,15 +290,17 @@ unsafe extern "system" fn window_proc(
                 APP.display_on.set(setting.Data[0] != 0);
                 resume(window);
             }
+            // Everything is drawn over what was there before.
+            WM_ERASEBKGND => return 1,
             WM_DPICHANGED => {
-                set_dpi(wparam as u32 & 0xffff);
+                let look = APP.painter.borrow().look();
+                set_look(window, look, wparam as u32 & 0xffff);
                 let to = &*(lparam as *const RECT);
-                let (width, height) = (to.right - to.left, to.bottom - to.top);
-                let flags = SWP_NOZORDER | SWP_NOACTIVATE;
-                SetWindowPos(window, null_mut(), to.left, to.top, width, height, flags);
-                InvalidateRect(window, null(), 1);
-                // The button moved; the next hover creates a new tooltip.
-                DestroyWindow(APP.tooltip.replace(null_mut()));
+                let position = POINT {
+                    x: to.left,
+                    y: to.top,
+                };
+                place(window, Some(position));
             }
             WM_DESTROY => {
                 notify(NIM_DELETE, window);
@@ -365,6 +330,7 @@ fn watched() -> bool {
 unsafe fn resume(window: HWND) {
     if watched() && APP.interval.get() == 0 {
         APP.sensors.borrow_mut().restart();
+        APP.curves.set([Curve::new(); ROWS.len()]);
         unsafe { set_timer(window, FIRST_INTERVAL) };
     }
 }
@@ -384,14 +350,15 @@ unsafe fn tick(window: HWND) {
 
         let new = APP.sensors.borrow_mut().read();
         let old = APP.reading.replace(new);
+        let mut curves = APP.curves.get();
+        for (curve, values) in curves.iter_mut().zip(new) {
+            curve.push(values.load);
+        }
+        APP.curves.set(curves);
         if APP.visible.get() {
-            for row in 0..ROWS.len() {
-                if old[row].load != new[row].load {
-                    draw_load(row);
-                }
-                if old[row].temperature != new[row].temperature {
-                    draw_temperature(row);
-                }
+            let moving = APP.painter.borrow().look().theme == Theme::History;
+            for row in (0..ROWS.len()).filter(|&row| moving || old[row] != new[row]) {
+                draw_row(row);
             }
         }
         if let Some(left) = APP.hover.get().checked_sub(1) {
@@ -437,17 +404,111 @@ unsafe fn toggle(window: HWND) {
 /// Puts the window at `position`, by default in the bottom right corner above the tray.
 unsafe fn place(window: HWND, position: Option<POINT>) {
     unsafe {
-        let (width, height, gap) = (scale(WIDTH), scale(HEIGHT), scale(SCREEN_GAP));
+        let (size, gap) = {
+            let painter = APP.painter.borrow();
+            (painter.size(), SCREEN_GAP * painter.dpi() as i32 / 96)
+        };
         let POINT { x, y } = position.unwrap_or_else(|| {
             let mut area: RECT = zeroed();
             SystemParametersInfoW(SPI_GETWORKAREA, 0, (&raw mut area).cast(), 0);
             POINT {
-                x: area.right - width - gap,
-                y: area.bottom - height - gap,
+                x: area.right - size.cx - gap,
+                y: area.bottom - size.cy - gap,
             }
         });
         let flags = SWP_NOZORDER | SWP_NOACTIVATE;
-        SetWindowPos(window, null_mut(), x, y, width, height, flags);
+        SetWindowPos(window, null_mut(), x, y, size.cx, size.cy, flags);
+        InvalidateRect(window, null(), 0);
+    }
+}
+
+// Looks
+
+unsafe fn set_look(window: HWND, look: Look, dpi: u32) {
+    APP.painter.borrow_mut().set(look, dpi);
+    unsafe {
+        set_frame(window, &look);
+        // The button moved; the next hover creates a new tooltip.
+        DestroyWindow(APP.tooltip.replace(null_mut()));
+    }
+}
+
+/// Applies and remembers what was chosen in the menu.
+unsafe fn change_look(window: HWND, look: Look) {
+    unsafe {
+        let mut old: RECT = zeroed();
+        GetWindowRect(window, &mut old);
+        let dpi = APP.painter.borrow().dpi();
+        set_look(window, look, dpi);
+        look.save();
+
+        // Keeps the distance to those edges of the screen that are closest.
+        let mut monitor: MONITORINFO = zeroed();
+        monitor.cbSize = size_of::<MONITORINFO>() as u32;
+        GetMonitorInfoW(
+            MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST),
+            &mut monitor,
+        );
+        let screen = monitor.rcWork;
+        let keep = |start: i32, end: i32, screen: i32, size: i32| {
+            if start + end > screen {
+                end - size
+            } else {
+                start
+            }
+        };
+        let size = APP.painter.borrow().size();
+        let position = POINT {
+            x: keep(old.left, old.right, screen.left + screen.right, size.cx),
+            y: keep(old.top, old.bottom, screen.top + screen.bottom, size.cy),
+        };
+        place(window, Some(position));
+        release_memory();
+    }
+}
+
+/// Tells the window manager which parts of the window to draw: see-through
+/// background, edge, round corners and shadow.
+unsafe fn set_frame(window: HWND, look: &Look) {
+    type SetAttribute = unsafe extern "system" fn(HWND, u32, *const c_void, u32) -> HRESULT;
+    type BlurBehind = unsafe extern "system" fn(HWND, *const DWM_BLURBEHIND) -> HRESULT;
+    let dwm = Library::load(w!("dwmapi.dll"));
+    unsafe {
+        let function: Option<SetAttribute> = dwm.function(s!("DwmSetWindowAttribute"));
+        if let Some(set_attribute) = function {
+            let corners = if look.opacity > 0 {
+                DWMWCP_ROUND
+            } else {
+                DWMWCP_DONOTROUND
+            };
+            let edge = if look.theme == Theme::Glass {
+                rgb(190, 190, 190)
+            } else {
+                DWMWA_COLOR_DEFAULT
+            };
+            for (attribute, value) in [
+                (DWMWA_WINDOW_CORNER_PREFERENCE, corners as u32),
+                (DWMWA_BORDER_COLOR, edge),
+            ] {
+                let size = size_of_val(&value) as u32;
+                set_attribute(window, attribute as u32, (&raw const value).cast(), size);
+            }
+        }
+
+        let function: Option<BlurBehind> = dwm.function(s!("DwmEnableBlurBehindWindow"));
+        if let Some(blur_behind) = function {
+            // Since Windows 8 this no longer blurs, but still makes the window
+            // see-through. The empty region is what switches off the rest.
+            let region = CreateRectRgn(0, 0, -1, -1);
+            let blur = DWM_BLURBEHIND {
+                dwFlags: DWM_BB_ENABLE | DWM_BB_BLURREGION,
+                fEnable: (look.opacity < 100).into(),
+                hRgnBlur: region,
+                fTransitionOnMaximized: 0,
+            };
+            blur_behind(window, &blur);
+            DeleteObject(region);
+        }
     }
 }
 
@@ -466,6 +527,34 @@ unsafe fn menu(window: HWND) {
         };
         AppendMenuW(menu, MF_STRING, MENU_TOGGLE, toggle_text);
         AppendMenuW(menu, MF_STRING | on_top, MENU_ON_TOP, w!("Always on top"));
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        let look = APP.painter.borrow().look();
+        add_table(menu, w!("Theme"), MENU_THEME, &THEMES, &look.theme, false);
+        add_table(
+            menu,
+            w!("Accent colour"),
+            MENU_ACCENT,
+            &ACCENTS,
+            &look.accent,
+            true,
+        );
+        add_table(
+            menu,
+            w!("Background"),
+            MENU_BACKGROUND,
+            &BACKGROUNDS,
+            &look.background,
+            true,
+        );
+        add_table(
+            menu,
+            w!("Background opacity"),
+            MENU_OPACITY,
+            &OPACITIES,
+            &look.opacity,
+            false,
+        );
+        add_table(menu, w!("Size"), MENU_SIZE, &SIZES, &look.size, false);
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(menu, MF_STRING, MENU_QUIT, w!("Quit"));
 
@@ -489,19 +578,73 @@ unsafe fn menu(window: HWND) {
             MENU_QUIT => {
                 DestroyWindow(window);
             }
-            _ => {}
+            choice => {
+                if let Some(new) = chosen_look(window, look, choice) {
+                    change_look(window, new);
+                }
+            }
         }
     }
+}
+
+/// Adds a submenu with everything in `table`, and with a dialog for any other
+/// colour if there is a `custom` choice.
+unsafe fn add_table<T: PartialEq>(
+    menu: HMENU,
+    title: PCWSTR,
+    first: usize,
+    table: &[(PCWSTR, T)],
+    current: &T,
+    custom: bool,
+) {
+    let custom = custom.then_some((w!("Custom..."), None));
+    let known = table.iter().any(|(_, value)| value == current);
+    unsafe {
+        let submenu = CreatePopupMenu();
+        let entries = table.iter().map(|(name, value)| (*name, Some(value)));
+        for (index, (name, value)) in entries.chain(custom).enumerate() {
+            let checked = value.map_or(!known, |value| value == current);
+            let flags = if checked { MF_CHECKED } else { MF_UNCHECKED };
+            AppendMenuW(submenu, MF_STRING | flags, first + index, name);
+        }
+        AppendMenuW(menu, MF_POPUP, submenu as usize, title);
+    }
+}
+
+/// `look` with the one thing changed that was chosen in the menu.
+fn chosen_look(window: HWND, look: Look, choice: usize) -> Option<Look> {
+    let index = choice % 100;
+    let color = |table: &[(PCWSTR, COLORREF)], current| match table.get(index) {
+        Some(&(_, color)) => Some(color),
+        None => look::pick_color(window, current),
+    };
+    Some(match choice - index {
+        MENU_THEME => look.with_theme(THEMES.get(index)?.1),
+        MENU_ACCENT => Look {
+            accent: color(&ACCENTS, look.accent)?,
+            ..look
+        },
+        MENU_BACKGROUND => Look {
+            background: color(&BACKGROUNDS, look.background)?,
+            ..look
+        },
+        MENU_OPACITY => Look {
+            opacity: OPACITIES.get(index)?.1,
+            ..look
+        },
+        MENU_SIZE => Look {
+            size: SIZES.get(index)?.1,
+            ..look
+        },
+        _ => return None,
+    })
 }
 
 // CPU temperature
 
 /// The CPU's temperature column, which is also the top right corner.
 fn button_rect() -> RECT {
-    RECT {
-        left: scale(LOAD_RIGHT),
-        ..row_rect(CPU)
-    }
+    APP.painter.borrow().temperature_rect(CPU)
 }
 
 unsafe fn on_button(window: HWND, position: LPARAM) -> bool {
@@ -517,7 +660,7 @@ unsafe fn on_button(window: HWND, position: LPARAM) -> bool {
 
 unsafe fn set_cpu_column(window: HWND, column: CpuColumn) {
     APP.cpu_column.set(column);
-    unsafe { InvalidateRect(window, &button_rect(), 1) };
+    unsafe { InvalidateRect(window, &button_rect(), 0) };
 }
 
 /// Created on the first hover, so that nobody else pays for it.
@@ -645,27 +788,6 @@ unsafe fn suggest_download(window: HWND) {
     }
 }
 
-unsafe fn draw_shield() {
-    unsafe {
-        let row = row_rect(CPU);
-        let size = scale(SHIELD_SIZE);
-        if APP.shield.get().is_null() {
-            // SHGetStockIconInfo would do the same for almost 2 MB of memory.
-            let flags = LR_SHARED;
-            let shield = LoadImageW(null_mut(), IDI_SHIELD, IMAGE_ICON, size, size, flags);
-            APP.shield.set(shield);
-        }
-        let (x, y) = (
-            scale(WIDTH - MARGIN_X) - size,
-            (row.top + row.bottom - size) / 2,
-        );
-        // With a brush, icon and background are drawn in one step.
-        let brush = APP.background.get();
-        let (dc, shield) = (APP.dc.get(), APP.shield.get());
-        DrawIconEx(dc, x, y, shield, size, size, 0, brush, DI_NORMAL);
-    }
-}
-
 // Tray
 
 unsafe fn add_tray_icon(window: HWND) {
@@ -731,139 +853,26 @@ unsafe fn tray_data(window: HWND) -> NOTIFYICONDATAW {
 
 // Drawing
 
-fn scale(pixels: i32) -> i32 {
-    (pixels * APP.dpi.get() + 48) / 96
-}
-
-unsafe fn set_dpi(dpi: u32) {
-    APP.dpi.set(dpi as i32);
-    // Loaded again in the new size when it is next drawn.
-    APP.shield.set(null_mut());
-    unsafe {
-        let font = CreateFontW(
-            -scale(TEXT_HEIGHT - 2),
-            0,
-            0,
-            0,
-            FW_NORMAL as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET as u32,
-            OUT_DEFAULT_PRECIS as u32,
-            CLIP_DEFAULT_PRECIS as u32,
-            CLEARTYPE_QUALITY as u32,
-            DEFAULT_PITCH as u32,
-            w!("Segoe UI"),
-        );
-        SelectObject(APP.dc.get(), font);
-        let previous = APP.font.replace(font);
-        if !previous.is_null() {
-            DeleteObject(previous);
-        }
-    }
-}
-
-fn row_rect(row: usize) -> RECT {
-    let top = MARGIN_Y + ROW_HEIGHT * row as i32;
-    RECT {
-        left: 0,
-        top: scale(top),
-        right: scale(WIDTH),
-        bottom: scale(top + ROW_HEIGHT),
-    }
-}
-
-// Everything below draws straight to the window. Every pixel that changes is
-// written exactly once, so nothing flickers and no back buffer is needed.
-
 /// Draws everything, which is rarely needed: [`tick`] only draws what changed.
 unsafe fn paint(window: HWND) {
     unsafe {
         let mut state: PAINTSTRUCT = zeroed();
         BeginPaint(window, &mut state);
-        for (row, Row { label, .. }) in ROWS.iter().enumerate() {
-            let mut text = Text::new();
-            text.push(label);
-            draw_text(row, MARGIN_X, BAR_LEFT, TA_LEFT, LABEL, &text);
-            draw_load(row);
-            draw_temperature(row);
+        APP.painter.borrow_mut().draw_margins(APP.dc.get());
+        for row in 0..ROWS.len() {
+            draw_row(row);
         }
         EndPaint(window, &state);
     }
 }
 
-unsafe fn draw_load(row: usize) {
-    let load = APP.reading.get()[row].load;
-    let mut text = Text::new();
-    text.push_value(load, PERCENT);
-
-    let level = load.unwrap_or(0);
-    let (left, right) = (scale(BAR_LEFT), scale(BAR_RIGHT));
-    let split = left + (right - left) * level.min(100) as i32 / 100;
-    let area = row_rect(row);
-    let height = scale(BAR_HEIGHT);
-    let top = (area.top + area.bottom - height) / 2 + scale(1);
-    let bar = RECT {
-        left,
-        top,
-        right,
-        bottom: top + height,
+fn draw_row(row: usize) {
+    let column = match APP.cpu_column.get() {
+        CpuColumn::Button if row == CPU => Column::Shield,
+        CpuColumn::Installing(_) if row == CPU => Column::Dots,
+        _ => Column::Temperature,
     };
-    let hot = level >= ROWS[row].hot_load;
-    let filled = RECT {
-        right: split,
-        ..bar
-    };
-    let track = RECT { left: split, ..bar };
-    unsafe {
-        draw_text(row, BAR_RIGHT, LOAD_RIGHT, TA_RIGHT, VALUE, &text);
-        fill(&filled, if hot { HOT } else { EMBER });
-        fill(&track, TRACK);
-    }
-}
-
-unsafe fn draw_temperature(row: usize) {
-    let temperature = APP.reading.get()[row].temperature;
-    let mut text = Text::new();
-    match APP.cpu_column.get() {
-        CpuColumn::Button if row == CPU => return unsafe { draw_shield() },
-        CpuColumn::Installing(_) if row == CPU => text.push("..."),
-        _ if ROWS[row].has_temperature => text.push_value(temperature, CELSIUS),
-        _ => return,
-    }
-    let hot = temperature.is_some_and(|degrees| degrees >= HOT_TEMPERATURE);
-    let color = if hot { HOT } else { VALUE };
-    unsafe { draw_text(row, LOAD_RIGHT, WIDTH - MARGIN_X, TA_RIGHT, color, &text) };
-}
-
-/// Fills the row from `left` to `right`, both unscaled, with text on background.
-unsafe fn draw_text(row: usize, left: i32, right: i32, align: u32, color: COLORREF, text: &Text) {
-    let area = RECT {
-        left: scale(left),
-        right: scale(right),
-        ..row_rect(row)
-    };
-    let x = if align == TA_RIGHT {
-        area.right
-    } else {
-        area.left
-    };
-    let y = (area.top + area.bottom - scale(TEXT_HEIGHT + 2)) / 2;
-    let units = text.units();
-    let (dc, count) = (APP.dc.get(), units.len() as u32);
-    unsafe {
-        SetTextAlign(dc, align);
-        SetTextColor(dc, color);
-        SetBkColor(dc, BACKGROUND);
-        ExtTextOutW(dc, x, y, ETO_OPAQUE, &area, units.as_ptr(), count, null());
-    }
-}
-
-unsafe fn fill(area: &RECT, color: COLORREF) {
-    let dc = APP.dc.get();
-    unsafe {
-        SetBkColor(dc, color);
-        ExtTextOutW(dc, 0, 0, ETO_OPAQUE, area, null(), 0, null());
-    }
+    let (values, curve) = (APP.reading.get()[row], &APP.curves.get()[row]);
+    let mut painter = APP.painter.borrow_mut();
+    painter.draw_row(APP.dc.get(), row, values, curve, column);
 }

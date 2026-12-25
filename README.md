@@ -4,15 +4,15 @@
 > left home, took part in no quarrel, and simply kept watch over the fire.
 
 CPU, GPU and memory load, with the temperature of each processor, live, in one tiny window. One
-38 KB executable for Windows, no installer, no runtime, no settings file. Also runs on Linux.
+45 KB executable for Windows, no installer, no runtime. Also runs on Linux.
 
 <img src="docs/hestia.png" alt="The Hestia window: one row each for CPU, GPU and RAM, with load and temperature" width="244">
 
 ## Install
 
 [Download `hestia.exe`](https://github.com/rA9-001/Hestia/releases/latest), put it wherever you
-want it to live, and run it. To remove it, quit it and delete the file: it writes nothing to
-disk or to the registry.
+want it to live, and run it. To remove it, quit it and delete the file. Hestia writes no files;
+only if you change its looks, it remembers them in the registry under `HKCU\Software\Hestia`.
 
 SmartScreen warns about the download because the binary is not code-signed — *More info → Run
 anyway*, or build it yourself.
@@ -25,9 +25,21 @@ anyway*, or build it yourself.
 | Double-click | Hide it; Hestia stays in the tray |
 | Click the tray icon | Show or hide the window |
 | Hover over the tray icon | Current values as a tooltip |
-| Right-click either one | *Hide*, *Always on top*, *Quit* |
+| Right-click either one | *Hide*, *Always on top*, looks, *Quit* |
 
 The memory bar turns red from 90 %, a temperature from 85 °C.
+
+## Looks
+
+<img src="docs/themes.png" alt="The four themes: Ember with bars, Glass see-through with a bright edge, Floating as outlined text without a window, History with curves" width="608">
+
+*Ember*, the default, *Glass*, *Floating* and *History*, which shows the last minute as curves.
+All of them can be changed in the right-click menu:
+
+- **Accent colour** and **Background** — a few that go together, or any other through *Custom...*
+- **Background opacity** — from solid to none at all. The more you see through, the stronger the
+  outline around the text, so that it stays readable on anything.
+- **Size** — 80 % to 150 %, on top of the display's own scaling.
 
 ## CPU temperature
 
@@ -53,7 +65,7 @@ Measured on Windows 11 with an i9-10850K and an RTX 3070:
 
 | | Window visible | Hidden in the tray |
 | --- | --- | --- |
-| CPU | 0.13 % of one core | 0 — not a single cycle |
+| CPU | 0.12 to 0.16 % of one core, depending on the theme | 0 — not a single cycle |
 | Memory, as in Task Manager | 0.25 MB | 0.25 MB |
 | Memory, reserved in total | 1.2 MB | 1.2 MB |
 | Threads | 1 | 1 |
@@ -69,7 +81,8 @@ How it gets there:
 - **It asks for little.** CPU and memory load come from a single call. Querying one GPU engine can
   take half a millisecond, so only the 3D engine is read every second. The others (compute, copy,
   video) take turns, those in use far more often than those that never ran.
-- **It draws little.** Plain GDI, and only the values that changed.
+- **It draws little.** Plain GDI, and only the rows that changed. Transparency and curves are
+  computed for one row at a time, in a single buffer the size of that row.
 - **It cleans up.** Libraries needed only for a moment are unloaded again, start-up memory is
   handed back, and other programs' overlay hooks are kept out of the process.
 - **It carries nothing.** No UI framework, no Rust standard library, no C runtime; only DLLs
@@ -82,11 +95,11 @@ How it gets there:
 
 ## Linux
 
-The same window over X11, which also works on Wayland desktops through XWayland. The CPU
-temperature needs no shield there. There is no tray icon; minimise the window instead, and it
-stops measuring. GPU values need an NVIDIA card with the proprietary driver or an AMD card with
-`amdgpu`; others show `-`. NVIDIA's own library adds about 20 MB of memory; without it Hestia
-needs under 1 MB.
+The same window over X11, in the default theme only, which also works on Wayland desktops through
+XWayland. The CPU temperature needs no shield there. There is no tray icon; minimise the window
+instead, and it stops measuring. GPU values need an NVIDIA card with the proprietary driver or an
+AMD card with `amdgpu`; others show `-`. NVIDIA's own library adds about 20 MB of memory; without
+it Hestia needs under 1 MB.
 
 ## Building
 
