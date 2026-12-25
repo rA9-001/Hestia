@@ -1,7 +1,7 @@
 //! Starting as administrator and installing the PawnIO driver. Both only ever
 //! happen after a click on the shield.
 
-use core::mem::{size_of, zeroed};
+use core::mem::{forget, size_of, zeroed};
 use core::ptr::{null, null_mut};
 use core::slice;
 
@@ -9,12 +9,13 @@ use windows_sys::Win32::Foundation::{HANDLE, HWND};
 use windows_sys::Win32::System::Environment::GetCommandLineW;
 use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
 use windows_sys::Win32::UI::Shell::{
-    IsUserAnAdmin, SEE_MASK_DOENVSUBST, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOCLOSEPROCESS,
-    SHELLEXECUTEINFOW, ShellExecuteExW,
+    SEE_MASK_DOENVSUBST, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
-use windows_sys::core::PCWSTR;
-use windows_sys::w;
+use windows_sys::core::{BOOL, PCWSTR};
+use windows_sys::{s, w};
+
+use super::library::Library;
 
 /// How this instance was started.
 #[derive(Clone, Copy, PartialEq)]
@@ -54,7 +55,12 @@ fn ends_with(line: &[u16], end: &str) -> bool {
 }
 
 pub fn is_admin() -> bool {
-    unsafe { IsUserAnAdmin() != 0 }
+    type IsUserAnAdmin = unsafe extern "system" fn() -> BOOL;
+    let shell = Library::load(w!("shell32.dll"));
+    unsafe {
+        let function: Option<IsUserAnAdmin> = shell.function(s!("IsUserAnAdmin"));
+        function.is_some_and(|is_user_an_admin| is_user_an_admin() != 0)
+    }
 }
 
 /// Asks for administrator rights and, if granted, starts a second instance,
@@ -103,7 +109,13 @@ fn launch(
     parameters: PCWSTR,
     show: i32,
 ) -> Option<HANDLE> {
+    type ShellExecuteEx = unsafe extern "system" fn(*mut SHELLEXECUTEINFOW) -> BOOL;
+    let shell = Library::load(w!("shell32.dll"));
     unsafe {
+        let execute: ShellExecuteEx = shell.function(s!("ShellExecuteExW"))?;
+        // The call may leave threads behind that still run code of the DLL.
+        forget(shell);
+
         let mut info: SHELLEXECUTEINFOW = zeroed();
         info.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
         info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI;
@@ -115,13 +127,14 @@ fn launch(
         info.lpFile = file;
         info.lpParameters = parameters;
         info.nShow = show;
-        (ShellExecuteExW(&mut info) != 0).then_some(info.hProcess)
+        (execute(&mut info) != 0).then_some(info.hProcess)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::ends_with;
+    use super::*;
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
 
     #[test]
     fn only_the_last_argument_counts() {
@@ -134,5 +147,17 @@ mod tests {
         assert!(ends_with(&line("hestia.exe /replace  "), " /replace"));
         assert!(!ends_with(&line("x"), " /replace"));
         assert!(!ends_with(&line("  "), " /replace"));
+    }
+
+    #[test]
+    fn programs_start_from_paths_with_variables() {
+        let file = w!(r"%SystemRoot%\System32\cmd.exe");
+        let process = launch(null_mut(), null(), file, w!("/c exit 7"), SW_HIDE).unwrap();
+        let mut code = 0;
+        unsafe {
+            WaitForSingleObject(process, 10_000);
+            GetExitCodeProcess(process, &mut code);
+        }
+        assert_eq!(code, 7);
     }
 }

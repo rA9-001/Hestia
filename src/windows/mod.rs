@@ -2,6 +2,7 @@
 
 mod admin;
 mod cpu_temperature;
+mod library;
 mod sensors;
 
 #[cfg(not(test))]
@@ -9,24 +10,28 @@ mod runtime;
 
 use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
-use core::mem::{size_of, transmute, zeroed};
+use core::mem::{ManuallyDrop, size_of, zeroed};
 use core::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Dwm::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::*;
+use windows_sys::Win32::System::Power::*;
+use windows_sys::Win32::System::SystemServices::GUID_SESSION_DISPLAY_STATUS;
 use windows_sys::Win32::System::Threading::*;
 use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::HiDpi::*;
+use windows_sys::Win32::UI::Input::Ime::ImmDisableIME;
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{BOOL, HRESULT, PCWSTR};
 use windows_sys::{s, w};
 
-use crate::reading::{CELSIUS, HOT_TEMPERATURE, PERCENT, ROWS, Reading, Text, Values};
+use crate::reading::{CELSIUS, HOT_TEMPERATURE, PERCENT, ROWS, Reading, Row, Text, Values};
 use admin::Start;
 use cpu_temperature::CpuTemperature;
+use library::Library;
 use sensors::Sensors;
 
 const CLASS: PCWSTR = w!("Hestia");
@@ -91,10 +96,13 @@ enum CpuColumn {
 struct App {
     sensors: RefCell<Sensors>,
     reading: Cell<Reading>,
+    /// Belongs to the window for good and always has the font selected.
+    dc: Cell<HDC>,
     dpi: Cell<i32>,
     font: Cell<HFONT>,
     icon: Cell<HICON>,
     visible: Cell<bool>,
+    display_on: Cell<bool>,
     on_top: Cell<bool>,
     /// Current timer interval, zero while nothing is being measured.
     interval: Cell<u32>,
@@ -118,10 +126,12 @@ const NO_READING: Reading = [Values {
 static APP: App = App {
     sensors: RefCell::new(Sensors::new()),
     reading: Cell::new(NO_READING),
+    dc: Cell::new(null_mut()),
     dpi: Cell::new(96),
     font: Cell::new(null_mut()),
     icon: Cell::new(null_mut()),
     visible: Cell::new(false),
+    display_on: Cell::new(true),
     on_top: Cell::new(true),
     interval: Cell::new(0),
     hover: Cell::new(0),
@@ -150,12 +160,12 @@ pub fn run() -> u32 {
             position = Some(replace(running));
         }
 
-        prefer_efficiency();
+        save_resources();
 
         let instance = GetModuleHandleW(null());
         let mut class: WNDCLASSEXW = zeroed();
         class.cbSize = size_of::<WNDCLASSEXW>() as u32;
-        class.style = CS_DBLCLKS;
+        class.style = CS_DBLCLKS | CS_OWNDC;
         class.lpfnWndProc = Some(window_proc);
         class.hInstance = instance;
         class.hCursor = LoadCursorW(null_mut(), IDC_ARROW);
@@ -189,6 +199,10 @@ pub fn run() -> u32 {
             ChangeWindowMessageFilterEx(window, message, MSGFLT_ALLOW, null_mut());
         }
 
+        let display = &GUID_SESSION_DISPLAY_STATUS;
+        RegisterPowerSettingNotification(window, display, DEVICE_NOTIFY_WINDOW_HANDLE);
+
+        APP.dc.set(GetDC(window));
         round_corners(window);
         set_dpi(GetDpiForWindow(window));
         place(window, position);
@@ -229,14 +243,12 @@ unsafe fn replace(running: HWND) -> POINT {
     }
 }
 
-/// Loaded by hand because Windows would look for a dwmapi.dll next to the
-/// program first.
 unsafe fn round_corners(window: HWND) {
     type SetAttribute = unsafe extern "system" fn(HWND, u32, *const c_void, u32) -> HRESULT;
+    let dwm = Library::load(w!("dwmapi.dll"));
     unsafe {
-        let library = LoadLibraryExW(w!("dwmapi.dll"), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
-        if let Some(function) = GetProcAddress(library, s!("DwmSetWindowAttribute")) {
-            let set_attribute: SetAttribute = transmute(function);
+        let function: Option<SetAttribute> = dwm.function(s!("DwmSetWindowAttribute"));
+        if let Some(set_attribute) = function {
             let corners = DWMWCP_ROUND;
             set_attribute(
                 window,
@@ -248,13 +260,16 @@ unsafe fn round_corners(window: HWND) {
     }
 }
 
-/// Asks Windows to run us at low clock speeds and on efficiency cores.
-unsafe fn prefer_efficiency() {
+/// Asks Windows to run Hestia at low clock speeds and on efficiency cores, and
+/// to keep out what other programs load into every process with a window.
+unsafe fn save_resources() {
     let state = PROCESS_POWER_THROTTLING_STATE {
         Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
         ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
         StateMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
     };
+    // The one bit of PROCESS_MITIGATION_EXTENSION_POINT_DISABLE_POLICY.
+    let disable_extension_points = 1u32;
     unsafe {
         SetProcessInformation(
             GetCurrentProcess(),
@@ -262,7 +277,20 @@ unsafe fn prefer_efficiency() {
             (&raw const state).cast(),
             size_of_val(&state) as u32,
         );
+        SetProcessMitigationPolicy(
+            ProcessExtensionPointDisablePolicy,
+            (&raw const disable_extension_points).cast(),
+            size_of_val(&disable_extension_points),
+        );
+        // There is nothing to type into.
+        ImmDisableIME(u32::MAX);
     }
+}
+
+/// Gives back all memory that was only needed to start or to open a menu. What
+/// is still in use comes back by itself, which is about a tenth.
+unsafe fn release_memory() {
+    unsafe { SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX) };
 }
 
 unsafe extern "system" fn window_proc(
@@ -289,13 +317,16 @@ unsafe extern "system" fn window_proc(
                 WM_RBUTTONUP => menu(window),
                 WM_MOUSEMOVE => {
                     APP.hover.set(HOVER_READINGS);
-                    if APP.interval.get() == 0 {
-                        start(window);
-                    }
+                    resume(window);
                 }
                 _ => {}
             },
             WM_SHOW => show(window),
+            WM_POWERBROADCAST if wparam as u32 == PBT_POWERSETTINGCHANGE => {
+                let setting = &*(lparam as *const POWERBROADCAST_SETTING);
+                APP.display_on.set(setting.Data[0] != 0);
+                resume(window);
+            }
             WM_DPICHANGED => {
                 set_dpi(wparam as u32 & 0xffff);
                 let to = &*(lparam as *const RECT);
@@ -307,7 +338,7 @@ unsafe extern "system" fn window_proc(
                 DestroyWindow(APP.tooltip.replace(null_mut()));
             }
             WM_DESTROY => {
-                Shell_NotifyIconW(NIM_DELETE, &tray_data(window));
+                notify(NIM_DELETE, window);
                 PostQuitMessage(0);
             }
             // Explorer restarted and forgot every tray icon.
@@ -325,19 +356,25 @@ unsafe fn set_timer(window: HWND, interval: u32) {
     unsafe { SetCoalescableTimer(window, TIMER, interval, None, TOLERANCE) };
 }
 
-/// Begins measuring after a pause.
-unsafe fn start(window: HWND) {
-    APP.sensors.borrow_mut().restart();
-    unsafe { set_timer(window, FIRST_INTERVAL) };
+/// Whether anybody can see the values right now.
+fn watched() -> bool {
+    APP.hover.get() > 0 || APP.visible.get() && APP.display_on.get()
+}
+
+/// Begins measuring again if that is needed. [`tick`] is what stops it.
+unsafe fn resume(window: HWND) {
+    if watched() && APP.interval.get() == 0 {
+        APP.sensors.borrow_mut().restart();
+        unsafe { set_timer(window, FIRST_INTERVAL) };
+    }
 }
 
 unsafe fn tick(window: HWND) {
     unsafe {
-        let hovering = APP.hover.get() > 0;
-        if !hovering && !APP.visible.get() {
-            // Nobody is looking: stop completely.
+        if !watched() {
             KillTimer(window, TIMER);
             APP.interval.set(0);
+            release_memory();
             return;
         }
 
@@ -348,16 +385,22 @@ unsafe fn tick(window: HWND) {
         let new = APP.sensors.borrow_mut().read();
         let old = APP.reading.replace(new);
         if APP.visible.get() {
-            for row in (0..ROWS.len()).filter(|&row| old[row] != new[row]) {
-                InvalidateRect(window, &row_rect(row), 0);
+            for row in 0..ROWS.len() {
+                if old[row].load != new[row].load {
+                    draw_load(row);
+                }
+                if old[row].temperature != new[row].temperature {
+                    draw_temperature(row);
+                }
             }
         }
-        if hovering {
-            APP.hover.set(APP.hover.get() - 1);
-            Shell_NotifyIconW(NIM_MODIFY, &tray_data(window));
+        if let Some(left) = APP.hover.get().checked_sub(1) {
+            APP.hover.set(left);
+            notify(NIM_MODIFY, window);
         }
         if APP.interval.get() != INTERVAL {
             set_timer(window, INTERVAL);
+            release_memory();
         }
     }
 }
@@ -370,9 +413,8 @@ unsafe fn show(window: HWND) {
         if MonitorFromWindow(window, MONITOR_DEFAULTTONULL).is_null() {
             place(window, None);
         }
-        if !APP.visible.replace(true) {
-            start(window);
-        }
+        APP.visible.set(true);
+        resume(window);
         ShowWindow(window, SW_SHOWNOACTIVATE);
     }
 }
@@ -485,11 +527,11 @@ unsafe fn add_tooltip(window: HWND) {
         if !APP.tooltip.get().is_null() {
             return;
         }
-        let library = LoadLibraryExW(w!("comctl32.dll"), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
-        let Some(function) = GetProcAddress(library, s!("InitCommonControlsEx")) else {
+        // Stays loaded, as the tooltip needs it.
+        let controls = ManuallyDrop::new(Library::load(w!("comctl32.dll")));
+        let Some(init) = controls.function::<Init>(s!("InitCommonControlsEx")) else {
             return;
         };
-        let init: Init = transmute(function);
         init(&INITCOMMONCONTROLSEX {
             dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
             dwICC: ICC_BAR_CLASSES,
@@ -603,7 +645,7 @@ unsafe fn suggest_download(window: HWND) {
     }
 }
 
-unsafe fn draw_shield(dc: HDC) {
+unsafe fn draw_shield() {
     unsafe {
         let row = row_rect(CPU);
         let size = scale(SHIELD_SIZE);
@@ -619,7 +661,8 @@ unsafe fn draw_shield(dc: HDC) {
         );
         // With a brush, icon and background are drawn in one step.
         let brush = APP.background.get();
-        DrawIconEx(dc, x, y, APP.shield.get(), size, size, 0, brush, DI_NORMAL);
+        let (dc, shield) = (APP.dc.get(), APP.shield.get());
+        DrawIconEx(dc, x, y, shield, size, size, 0, brush, DI_NORMAL);
     }
 }
 
@@ -641,7 +684,18 @@ unsafe fn add_tray_icon(window: HWND) {
             );
             APP.icon.set(icon);
         }
-        Shell_NotifyIconW(NIM_ADD, &tray_data(window));
+        notify(NIM_ADD, window);
+    }
+}
+
+unsafe fn notify(action: NOTIFY_ICON_MESSAGE, window: HWND) {
+    type NotifyIcon =
+        unsafe extern "system" fn(NOTIFY_ICON_MESSAGE, *const NOTIFYICONDATAW) -> BOOL;
+    let shell = Library::load(w!("shell32.dll"));
+    unsafe {
+        if let Some(notify_icon) = shell.function::<NotifyIcon>(s!("Shell_NotifyIconW")) {
+            notify_icon(action, &tray_data(window));
+        }
     }
 }
 
@@ -683,6 +737,8 @@ fn scale(pixels: i32) -> i32 {
 
 unsafe fn set_dpi(dpi: u32) {
     APP.dpi.set(dpi as i32);
+    // Loaded again in the new size when it is next drawn.
+    APP.shield.set(null_mut());
     unsafe {
         let font = CreateFontW(
             -scale(TEXT_HEIGHT - 2),
@@ -700,6 +756,7 @@ unsafe fn set_dpi(dpi: u32) {
             DEFAULT_PITCH as u32,
             w!("Segoe UI"),
         );
+        SelectObject(APP.dc.get(), font);
         let previous = APP.font.replace(font);
         if !previous.is_null() {
             DeleteObject(previous);
@@ -717,107 +774,94 @@ fn row_rect(row: usize) -> RECT {
     }
 }
 
-/// Draws straight to the window. Every pixel that changes is written exactly
-/// once, so nothing flickers and no back buffer is needed.
+// Everything below draws straight to the window. Every pixel that changes is
+// written exactly once, so nothing flickers and no back buffer is needed.
+
+/// Draws everything, which is rarely needed: [`tick`] only draws what changed.
 unsafe fn paint(window: HWND) {
     unsafe {
         let mut state: PAINTSTRUCT = zeroed();
-        let dc = BeginPaint(window, &mut state);
-        let previous = SelectObject(dc, APP.font.get());
-        let reading = APP.reading.get();
-        for (index, row) in ROWS.iter().enumerate() {
-            let area = row_rect(index);
-            if area.bottom <= state.rcPaint.top || area.top >= state.rcPaint.bottom {
-                continue;
-            }
-
+        BeginPaint(window, &mut state);
+        for (row, Row { label, .. }) in ROWS.iter().enumerate() {
             let mut text = Text::new();
-            text.push(row.label);
-            let label = RECT {
-                left: scale(MARGIN_X),
-                right: scale(BAR_LEFT),
-                ..area
-            };
-            draw_text(dc, &label, label.left, TA_LEFT, LABEL, &text);
-
-            let Values { load, temperature } = reading[index];
-            let mut text = Text::new();
-            text.push_value(load, PERCENT);
-            let cell = RECT {
-                left: scale(BAR_RIGHT),
-                right: scale(LOAD_RIGHT),
-                ..area
-            };
-            draw_text(dc, &cell, cell.right, TA_RIGHT, VALUE, &text);
-
-            let column = APP.cpu_column.get();
-            if index == CPU && column == CpuColumn::Button {
-                draw_shield(dc);
-            } else if row.has_temperature {
-                let mut text = Text::new();
-                if index == CPU && column != CpuColumn::Temperature {
-                    text.push("...");
-                } else {
-                    text.push_value(temperature, CELSIUS);
-                }
-                let cell = RECT {
-                    left: scale(LOAD_RIGHT),
-                    right: scale(WIDTH - MARGIN_X),
-                    ..area
-                };
-                let hot = temperature.is_some_and(|degrees| degrees >= HOT_TEMPERATURE);
-                let color = if hot { HOT } else { VALUE };
-                draw_text(dc, &cell, cell.right, TA_RIGHT, color, &text);
-            }
-
-            let level = load.unwrap_or(0);
-            let (left, right) = (scale(BAR_LEFT), scale(BAR_RIGHT));
-            let split = left + (right - left) * level.min(100) as i32 / 100;
-            let height = scale(BAR_HEIGHT);
-            let top = (area.top + area.bottom - height) / 2 + scale(1);
-            let bar = RECT {
-                left,
-                top,
-                right,
-                bottom: top + height,
-            };
-            let color = if level >= row.hot_load { HOT } else { EMBER };
-            fill(
-                dc,
-                &RECT {
-                    right: split,
-                    ..bar
-                },
-                color,
-            );
-            fill(dc, &RECT { left: split, ..bar }, TRACK);
+            text.push(label);
+            draw_text(row, MARGIN_X, BAR_LEFT, TA_LEFT, LABEL, &text);
+            draw_load(row);
+            draw_temperature(row);
         }
-        SelectObject(dc, previous);
         EndPaint(window, &state);
     }
 }
 
-unsafe fn draw_text(dc: HDC, area: &RECT, x: i32, align: u32, color: COLORREF, text: &Text) {
-    let units = text.units();
+unsafe fn draw_load(row: usize) {
+    let load = APP.reading.get()[row].load;
+    let mut text = Text::new();
+    text.push_value(load, PERCENT);
+
+    let level = load.unwrap_or(0);
+    let (left, right) = (scale(BAR_LEFT), scale(BAR_RIGHT));
+    let split = left + (right - left) * level.min(100) as i32 / 100;
+    let area = row_rect(row);
+    let height = scale(BAR_HEIGHT);
+    let top = (area.top + area.bottom - height) / 2 + scale(1);
+    let bar = RECT {
+        left,
+        top,
+        right,
+        bottom: top + height,
+    };
+    let hot = level >= ROWS[row].hot_load;
+    let filled = RECT {
+        right: split,
+        ..bar
+    };
+    let track = RECT { left: split, ..bar };
+    unsafe {
+        draw_text(row, BAR_RIGHT, LOAD_RIGHT, TA_RIGHT, VALUE, &text);
+        fill(&filled, if hot { HOT } else { EMBER });
+        fill(&track, TRACK);
+    }
+}
+
+unsafe fn draw_temperature(row: usize) {
+    let temperature = APP.reading.get()[row].temperature;
+    let mut text = Text::new();
+    match APP.cpu_column.get() {
+        CpuColumn::Button if row == CPU => return unsafe { draw_shield() },
+        CpuColumn::Installing(_) if row == CPU => text.push("..."),
+        _ if ROWS[row].has_temperature => text.push_value(temperature, CELSIUS),
+        _ => return,
+    }
+    let hot = temperature.is_some_and(|degrees| degrees >= HOT_TEMPERATURE);
+    let color = if hot { HOT } else { VALUE };
+    unsafe { draw_text(row, LOAD_RIGHT, WIDTH - MARGIN_X, TA_RIGHT, color, &text) };
+}
+
+/// Fills the row from `left` to `right`, both unscaled, with text on background.
+unsafe fn draw_text(row: usize, left: i32, right: i32, align: u32, color: COLORREF, text: &Text) {
+    let area = RECT {
+        left: scale(left),
+        right: scale(right),
+        ..row_rect(row)
+    };
+    let x = if align == TA_RIGHT {
+        area.right
+    } else {
+        area.left
+    };
     let y = (area.top + area.bottom - scale(TEXT_HEIGHT + 2)) / 2;
+    let units = text.units();
+    let (dc, count) = (APP.dc.get(), units.len() as u32);
     unsafe {
         SetTextAlign(dc, align);
         SetTextColor(dc, color);
         SetBkColor(dc, BACKGROUND);
-        ExtTextOutW(
-            dc,
-            x,
-            y,
-            ETO_OPAQUE,
-            area,
-            units.as_ptr(),
-            units.len() as u32,
-            null(),
-        );
+        ExtTextOutW(dc, x, y, ETO_OPAQUE, &area, units.as_ptr(), count, null());
     }
 }
 
-unsafe fn fill(dc: HDC, area: &RECT, color: COLORREF) {
+unsafe fn fill(area: &RECT, color: COLORREF) {
+    let dc = APP.dc.get();
     unsafe {
         SetBkColor(dc, color);
         ExtTextOutW(dc, 0, 0, ETO_OPAQUE, area, null(), 0, null());

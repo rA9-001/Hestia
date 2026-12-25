@@ -4,7 +4,7 @@
 > left home, took part in no quarrel, and simply kept watch over the fire.
 
 CPU, GPU and memory load, with the temperature of each processor, live, in one tiny window. One
-36 KB executable for Windows, no installer, no runtime, no settings file. Also runs on Linux.
+38 KB executable for Windows, no installer, no runtime, no settings file. Also runs on Linux.
 
 <img src="docs/hestia.png" alt="The Hestia window: one row each for CPU, GPU and RAM, with load and temperature" width="244">
 
@@ -53,21 +53,25 @@ Measured on Windows 11 with an i9-10850K and an RTX 3070:
 
 | | Window visible | Hidden in the tray |
 | --- | --- | --- |
-| CPU | 0.2 to 0.3 % of one core | 0 — not a single cycle |
-| Memory (private) | 2.5 MB | 2.5 MB |
+| CPU | 0.13 % of one core | 0 — not a single cycle |
+| Memory, as in Task Manager | 0.25 MB | 0.25 MB |
+| Memory, reserved in total | 1.2 MB | 1.2 MB |
 | Threads | 1 | 1 |
 
 Running as administrator costs the same.
 
 How it gets there:
 
-- **It sleeps.** One reading a second while the window is visible, none while it is hidden. The
-  timer is coalesced, so Windows can bundle the wake-up with others.
+- **It sleeps.** One reading a second while the window is visible, none while it is hidden or the
+  display is off. The timer is coalesced, so Windows can bundle the wake-up with others.
 - **It asks the kernel directly.** GPU load and temperature come from the same graphics kernel
   calls Task Manager uses, for any vendor. No WMI, no `nvidia-smi`, no background service.
-- **It asks for little.** Querying one GPU engine can take a millisecond. The 3D engine is read
-  every second, the others (compute, copy, video) in turns over four seconds.
-- **It draws little.** Plain GDI, and only the rows whose value changed.
+- **It asks for little.** CPU and memory load come from a single call. Querying one GPU engine can
+  take half a millisecond, so only the 3D engine is read every second. The others (compute, copy,
+  video) take turns, those in use far more often than those that never ran.
+- **It draws little.** Plain GDI, and only the values that changed.
+- **It cleans up.** Libraries needed only for a moment are unloaded again, start-up memory is
+  handed back, and other programs' overlay hooks are kept out of the process.
 - **It carries nothing.** No UI framework, no Rust standard library, no C runtime; only DLLs
   that ship with Windows. It also asks Windows to run it in efficiency mode.
 

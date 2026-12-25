@@ -7,25 +7,26 @@
 use core::mem::{size_of, zeroed};
 
 use windows_sys::Wdk::Graphics::Direct3D::*;
-use windows_sys::Win32::Foundation::{FILETIME, LUID};
-use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+use windows_sys::Wdk::System::SystemInformation::{
+    NtQuerySystemInformation, SystemPerformanceInformation,
+};
+use windows_sys::Win32::Foundation::LUID;
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-use windows_sys::Win32::System::Threading::GetSystemTimes;
+use windows_sys::Win32::System::Threading::{ALL_PROCESSOR_GROUPS, GetActiveProcessorCount};
+use windows_sys::Win32::System::WindowsProgramming::QueryUnbiasedInterruptTimePrecise;
 
 use super::cpu_temperature::CpuTemperature;
-use crate::reading::{Counter, Reading, Values};
+use crate::reading::{Counter, Reading, Values, percent};
 
 const MAX_ADAPTERS: usize = 16;
-const MAX_ENGINES: usize = 64;
-/// Asking for one engine makes the driver ask the GPU, which takes about a
-/// millisecond. So only the 3D engine is read every time, the others in turns.
-const TURNS: usize = 4;
+const MAX_ENGINES: usize = 32;
+const PAGE_SIZE: u64 = 4096;
 
 const RENDER_SUPPORTED: u32 = 1 << 0;
 const SOFTWARE_DEVICE: u32 = 1 << 2;
 
 pub struct Sensors {
-    cpu: Counter,
+    system: System,
     cpu_temperature: Option<CpuTemperature>,
     gpu: Option<Gpu>,
 }
@@ -33,7 +34,7 @@ pub struct Sensors {
 impl Sensors {
     pub const fn new() -> Self {
         Self {
-            cpu: Counter::new(),
+            system: System::new(),
             cpu_temperature: None,
             gpu: None,
         }
@@ -47,7 +48,7 @@ impl Sensors {
 
     /// Forgets the time before now, so that a pause does not count as load.
     pub fn restart(&mut self) {
-        cpu_load(&mut self.cpu);
+        self.system.restart();
         match &mut self.gpu {
             Some(gpu) => gpu.restart(),
             None => self.gpu = Gpu::open(),
@@ -56,8 +57,9 @@ impl Sensors {
 
     /// CPU and GPU load are averages since the previous call.
     pub fn read(&mut self) -> Reading {
+        let (cpu, ram) = self.system.read().unzip();
         let cpu = Values {
-            load: cpu_load(&mut self.cpu),
+            load: cpu,
             temperature: self.cpu_temperature.as_ref().and_then(CpuTemperature::read),
         };
 
@@ -75,44 +77,75 @@ impl Sensors {
         };
 
         let ram = Values {
-            load: memory(),
+            load: ram,
             temperature: None,
         };
         [cpu, gpu, ram]
     }
 }
 
-fn cpu_load(counter: &mut Counter) -> Option<u8> {
-    let zero = FILETIME {
-        dwLowDateTime: 0,
-        dwHighDateTime: 0,
-    };
-    let (mut idle, mut kernel, mut user) = (zero, zero, zero);
-    if unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) } == 0 {
-        return None;
-    }
-    let ticks = |time: FILETIME| (time.dwHighDateTime as u64) << 32 | time.dwLowDateTime as u64;
-    // Windows counts idle time as kernel time.
-    let total = ticks(kernel) + ticks(user);
-    Some(counter.update(total.saturating_sub(ticks(idle)), total))
+/// The start of what Windows calls SYSTEM_PERFORMANCE_INFORMATION. It answers
+/// for all processors and the memory at once, at a quarter of the price of
+/// GetSystemTimes and GlobalMemoryStatusEx.
+#[repr(C)]
+struct Performance {
+    /// Of all processors together, in units of 100 ns.
+    idle_time: u64,
+    io: [u32; 9],
+    available_pages: u32,
+    rest: [u32; 66],
 }
 
-fn memory() -> Option<u8> {
-    unsafe {
-        let mut status: MEMORYSTATUSEX = zeroed();
-        status.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
-        (GlobalMemoryStatusEx(&mut status) != 0).then_some(status.dwMemoryLoad as u8)
+struct System {
+    cpu: Counter,
+    processors: u64,
+    pages: u64,
+}
+
+impl System {
+    const fn new() -> Self {
+        Self {
+            cpu: Counter::new(),
+            processors: 0,
+            pages: 0,
+        }
+    }
+
+    fn restart(&mut self) {
+        unsafe {
+            self.processors = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS).into();
+            let mut memory: MEMORYSTATUSEX = zeroed();
+            memory.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+            GlobalMemoryStatusEx(&mut memory);
+            self.pages = memory.ullTotalPhys / PAGE_SIZE;
+        }
+        self.read();
+    }
+
+    /// Load of the CPU since the previous call, and of the memory right now.
+    fn read(&mut self) -> Option<(u8, u8)> {
+        let info = unsafe {
+            let mut info: Performance = zeroed();
+            let status = NtQuerySystemInformation(
+                SystemPerformanceInformation,
+                (&raw mut info).cast(),
+                size_of::<Performance>() as u32,
+                &mut 0,
+            );
+            (status >= 0).then_some(info)?
+        };
+        let total = now() * self.processors;
+        let cpu = self.cpu.update(total.wrapping_sub(info.idle_time), total);
+        let used = self.pages.saturating_sub(info.available_pages.into());
+        Some((cpu, percent(used, self.pages)))
     }
 }
 
-/// Time in the 100 ns units the graphics kernel counts in.
+/// Time the PC was awake since it started, in units of 100 ns.
 fn now() -> u64 {
-    let (mut ticks, mut per_second) = (0, 1);
-    unsafe {
-        QueryPerformanceCounter(&mut ticks);
-        QueryPerformanceFrequency(&mut per_second);
-    }
-    (ticks as u128 * 10_000_000 / per_second as u128) as u64
+    let mut time = 0;
+    unsafe { QueryUnbiasedInterruptTimePrecise(&mut time) };
+    time
 }
 
 struct Gpu {
@@ -120,7 +153,10 @@ struct Gpu {
     luid: LUID,
     engine_count: usize,
     engines: [Engine; MAX_ENGINES],
+    /// The engines that were last read besides 3D: one that is in use, and one
+    /// that has not done anything since the PC started.
     turn: usize,
+    idle_turn: usize,
 }
 
 /// 3D, compute, copy, video decode and so on. The first one is 3D.
@@ -168,33 +204,57 @@ impl Gpu {
                     load: 0,
                 }; MAX_ENGINES],
                 turn: 0,
+                idle_turn: 0,
             };
             let info = gpu.statistics(D3DKMT_QUERYSTATISTICS_ADAPTER, 0)?;
             gpu.engine_count = (info.AdapterInformation.NodeCount as usize).min(MAX_ENGINES);
-            gpu.restart();
+            for index in 0..gpu.engine_count {
+                gpu.read_engine(index)?;
+                gpu.engines[index].load = 0;
+            }
             Some(gpu)
         }
     }
 
     fn restart(&mut self) {
         for index in 0..self.engine_count {
-            self.read_engine(index);
+            if self.engines[index].counter.moved() {
+                self.read_engine(index);
+            }
             self.engines[index].load = 0;
         }
     }
 
     /// Load of the busiest engine, as in Task Manager.
+    ///
+    /// Asking for one engine can make the driver ask the GPU, which takes half a
+    /// millisecond and is most of what Hestia costs. So besides 3D only one
+    /// other engine is read each time.
     fn load(&mut self) -> Option<u8> {
-        self.turn = (self.turn + 1) % TURNS;
-        for index in 0..self.engine_count {
-            if index == 0 || index % TURNS == self.turn {
-                self.read_engine(index)?;
-            }
+        self.read_engine(0)?;
+        let next = self.next_engine();
+        if next != 0 {
+            self.read_engine(next)?;
         }
         self.engines[..self.engine_count]
             .iter()
             .map(|engine| engine.load)
             .max()
+    }
+
+    /// Goes round the engines in use, with one unused engine after each round.
+    fn next_engine(&mut self) -> usize {
+        let after = |index: usize, moved: bool| {
+            (index + 1..self.engine_count).find(|&i| self.engines[i].counter.moved() == moved)
+        };
+        if let Some(next) = after(self.turn, true) {
+            self.turn = next;
+            return next;
+        }
+        self.turn = 0;
+        let next = after(self.idle_turn, false).or_else(|| after(0, false));
+        self.idle_turn = next.unwrap_or(0);
+        self.idle_turn
     }
 
     fn read_engine(&mut self, index: usize) -> Option<()> {
@@ -261,4 +321,51 @@ unsafe fn query<T>(handle: u32, kind: KMTQUERYADAPTERINFOTYPE, data: &mut T) -> 
         PrivateDriverDataSize: size_of::<T>() as u32,
     };
     (unsafe { D3DKMTQueryAdapterInfo(&mut request) } >= 0).then_some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gpu(engine_count: usize, used: &[usize]) -> Gpu {
+        let engine = Engine {
+            counter: Counter::new(),
+            load: 0,
+        };
+        let mut gpu = Gpu {
+            handle: 0,
+            luid: unsafe { zeroed() },
+            engine_count,
+            engines: [engine; MAX_ENGINES],
+            turn: 0,
+            idle_turn: 0,
+        };
+        for &index in used {
+            gpu.engines[index].counter.update(1, 1);
+        }
+        gpu
+    }
+
+    #[test]
+    fn engines_in_use_take_turns_and_unused_ones_follow_now_and_then() {
+        let mut gpu = gpu(6, &[0, 2, 5]);
+        let turns: Vec<_> = (0..12).map(|_| gpu.next_engine()).collect();
+        assert_eq!(turns, [2, 5, 1, 2, 5, 3, 2, 5, 4, 2, 5, 1]);
+    }
+
+    #[test]
+    fn a_gpu_with_one_engine_has_no_other_to_read() {
+        let mut gpu = gpu(1, &[0]);
+        assert_eq!([gpu.next_engine(), gpu.next_engine()], [0, 0]);
+    }
+
+    #[test]
+    fn cpu_and_memory_are_measured() {
+        let mut system = System::new();
+        system.restart();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let (cpu, ram) = system.read().unwrap();
+        assert!(cpu <= 100);
+        assert!((1..100).contains(&ram));
+    }
 }

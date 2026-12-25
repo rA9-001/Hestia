@@ -56,6 +56,12 @@ impl Counter {
         Self { busy: 0, total: 0 }
     }
 
+    /// Whether there was ever anything to count.
+    #[cfg(windows)]
+    pub fn moved(&self) -> bool {
+        self.busy != 0
+    }
+
     /// Returns the load since the previous call.
     pub fn update(&mut self, busy: u64, total: u64) -> u8 {
         let load = percent(
