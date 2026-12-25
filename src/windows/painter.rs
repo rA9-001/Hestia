@@ -14,8 +14,10 @@ use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DI_NORMAL, DrawIconEx, HICON, IDI_SHIELD, IMAGE_ICON, LR_SHARED, LoadImageW,
 };
+use windows_sys::core::PCWSTR;
 use windows_sys::w;
 
+use super::glyphs;
 use super::look::{Look, Theme, rgb};
 use crate::reading::{CELSIUS, HOT_TEMPERATURE, PERCENT, ROWS, Text, Values};
 
@@ -24,6 +26,13 @@ const SAMPLES: usize = 60;
 const BAR_HEIGHT: i32 = 4;
 const CURVE_HEIGHT: i32 = 16;
 const SHIELD_SIZE: i32 = 16;
+/// Side of one block in the glyphs.
+const BLOCK: i32 = 2;
+/// Room for the unit behind the digits of a digital display.
+const UNIT_WIDTH: i32 = 16;
+/// Distance of the frame to the edges of the window, on top for its title.
+const FRAME: i32 = 6;
+const FRAME_TOP: i32 = 9;
 
 /// `0xAARRGGBB`, with the colours already multiplied by the alpha.
 type Pixel = u32;
@@ -32,38 +41,76 @@ const BLACK: Pixel = 0xff00_0000;
 const WHITE: Pixel = 0xffff_ffff;
 const HOT: Pixel = 0xffeb_4034;
 
+/// How numbers are drawn.
+#[derive(PartialEq)]
+enum Digits {
+    Font,
+    Blocks,
+    Segments,
+}
+
+/// What shows the load beside the number.
+enum Meter {
+    Bar,
+    Curve,
+    /// Blocks in a row, each this wide and high and this far from the next.
+    Blocks {
+        width: i32,
+        height: i32,
+        pitch: i32,
+    },
+    /// A curve of dots.
+    Dots,
+}
+
 /// Positions in pixels at 100 % scaling.
 struct Layout {
     width: i32,
     margin_x: i32,
-    margin_y: i32,
+    margin_top: i32,
+    margin_bottom: i32,
     row_height: i32,
-    /// The bar or curve; without one, both are the same.
+    /// The meter; without one, both are the same.
     bar_left: i32,
     bar_right: i32,
     /// Right edge of the load column; the temperature column follows.
     load_right: i32,
+    font: PCWSTR,
     font_size: i32,
     line_height: i32,
     font_weight: FONT_WEIGHT,
+    digits: Digits,
+    meter: Meter,
+    /// Whether there is a frame with a title around the rows.
+    framed: bool,
 }
 
-const WITH_BARS: Layout = Layout {
+const EMBER: Layout = Layout {
     width: 244,
     margin_x: 14,
-    margin_y: 9,
+    margin_top: 9,
+    margin_bottom: 9,
     row_height: 22,
     bar_left: 50,
     bar_right: 134,
     load_right: 180,
+    font: w!("Segoe UI"),
     font_size: 13,
     line_height: 17,
     font_weight: FW_NORMAL,
+    digits: Digits::Font,
+    meter: Meter::Bar,
+    framed: false,
 };
-const TEXT_ONLY: Layout = Layout {
+const HISTORY: Layout = Layout {
+    meter: Meter::Curve,
+    ..EMBER
+};
+const FLOATING: Layout = Layout {
     width: 200,
     margin_x: 8,
-    margin_y: 5,
+    margin_top: 5,
+    margin_bottom: 5,
     row_height: 25,
     bar_left: 58,
     bar_right: 58,
@@ -71,6 +118,56 @@ const TEXT_ONLY: Layout = Layout {
     font_size: 17,
     line_height: 23,
     font_weight: FW_SEMIBOLD,
+    ..EMBER
+};
+const PIXEL: Layout = Layout {
+    width: 316,
+    row_height: 24,
+    bar_left: 72,
+    bar_right: 144,
+    load_right: 218,
+    digits: Digits::Blocks,
+    meter: Meter::Blocks {
+        width: 6,
+        height: 14,
+        pitch: 8,
+    },
+    ..EMBER
+};
+const DIGITAL: Layout = Layout {
+    width: 266,
+    margin_top: 8,
+    margin_bottom: 8,
+    row_height: 26,
+    bar_left: 52,
+    bar_right: 124,
+    load_right: 191,
+    font_size: 11,
+    line_height: 15,
+    font_weight: FW_SEMIBOLD,
+    digits: Digits::Segments,
+    meter: Meter::Blocks {
+        width: 3,
+        height: 13,
+        pitch: 4,
+    },
+    ..EMBER
+};
+const TERMINAL: Layout = Layout {
+    width: 262,
+    margin_x: 15,
+    margin_top: 17,
+    margin_bottom: 11,
+    row_height: 19,
+    bar_left: 49,
+    bar_right: 133,
+    load_right: 178,
+    font: w!("Consolas"),
+    font_size: 14,
+    line_height: 16,
+    meter: Meter::Dots,
+    framed: true,
+    ..EMBER
 };
 
 /// What the temperature column shows.
@@ -116,6 +213,8 @@ struct Colors {
     outline: Pixel,
     /// How strong the outline is, out of 255.
     outlined: u32,
+    /// Whether it is a shadow to the lower right instead.
+    shadow: bool,
     label: Pixel,
     value: Pixel,
     accent: Pixel,
@@ -142,6 +241,7 @@ impl Painter {
                 background: 0,
                 outline: 0,
                 outlined: 0,
+                shadow: false,
                 label: 0,
                 value: 0,
                 accent: 0,
@@ -164,9 +264,18 @@ impl Painter {
 
     fn layout(&self) -> &'static Layout {
         match self.look.theme {
-            Theme::Floating => &TEXT_ONLY,
-            _ => &WITH_BARS,
+            Theme::Ember | Theme::Glass => &EMBER,
+            Theme::Floating => &FLOATING,
+            Theme::History => &HISTORY,
+            Theme::Pixel => &PIXEL,
+            Theme::Digital => &DIGITAL,
+            Theme::Terminal => &TERMINAL,
         }
+    }
+
+    /// Whether every row changes with every reading.
+    pub fn moves(&self) -> bool {
+        matches!(self.layout().meter, Meter::Curve | Meter::Dots)
     }
 
     fn scale(&self, pixels: i32) -> i32 {
@@ -176,15 +285,16 @@ impl Painter {
     /// Size of the whole window.
     pub fn size(&self) -> SIZE {
         let layout = self.layout();
+        let rows = layout.row_height * ROWS.len() as i32;
         SIZE {
             cx: self.scale(layout.width),
-            cy: self.scale(layout.row_height * ROWS.len() as i32 + 2 * layout.margin_y),
+            cy: self.scale(layout.margin_top + rows + layout.margin_bottom),
         }
     }
 
     fn row_rect(&self, row: usize) -> RECT {
         let layout = self.layout();
-        let top = layout.margin_y + layout.row_height * row as i32;
+        let top = layout.margin_top + layout.row_height * row as i32;
         RECT {
             left: 0,
             top: self.scale(top),
@@ -259,7 +369,7 @@ impl Painter {
                 CLIP_DEFAULT_PRECIS as u32,
                 quality as u32,
                 DEFAULT_PITCH as u32,
-                w!("Segoe UI"),
+                layout.font,
             );
             DeleteObject(SelectObject(self.dc, font));
         }
@@ -276,11 +386,27 @@ impl Painter {
 
     /// Draws what is above the first and below the last row.
     pub fn draw_margins(&mut self, window: HDC) {
-        let background = self.colors.background;
-        self.pixels().fill(background);
         let (top, bottom) = (self.row_rect(0).top, self.row_rect(ROWS.len() - 1).bottom);
+        let bottom_height = self.size().cy - bottom;
+        let (framed, background) = (self.layout().framed, self.colors.background);
+        self.pixels().fill(0);
+        if framed {
+            let mut title = Text::new();
+            title.push(TITLE);
+            let center = 2 * self.scale(FRAME_TOP) + 1;
+            self.draw_text(TITLE_LEFT, TA_LEFT, center, &title);
+        }
+        self.blend_text(&[(self.width, self.colors.accent)]);
+        if framed {
+            self.draw_frame(0, top);
+        }
         self.copy(window, 0, top);
-        self.copy(window, bottom, self.size().cy - bottom);
+
+        self.pixels().fill(background);
+        if framed {
+            self.draw_frame(bottom, bottom_height);
+        }
+        self.copy(window, bottom, bottom_height);
     }
 
     fn copy(&self, window: HDC, top: i32, height: i32) {
@@ -298,6 +424,9 @@ impl Painter {
         let layout = self.layout();
         let area = self.row_rect(row);
         let height = area.bottom - area.top;
+        let has_temperature = column == Column::Temperature && ROWS[row].has_temperature;
+        let (load_right, right) = (layout.load_right, layout.width - layout.margin_x);
+        let segments = layout.digits == Digits::Segments;
 
         self.pixels().fill(0);
         let mut text = Text::new();
@@ -305,32 +434,69 @@ impl Painter {
         self.draw_text(layout.margin_x, TA_LEFT, height, &text);
 
         let mut text = Text::new();
-        text.push_value(values.load, PERCENT);
-        self.draw_text(layout.load_right, TA_RIGHT, height, &text);
+        if segments {
+            text.push("%");
+        } else {
+            text.push_value(values.load, PERCENT);
+        }
+        self.draw_text(load_right, TA_RIGHT, height, &text);
 
         let mut text = Text::new();
-        match column {
-            Column::Temperature if ROWS[row].has_temperature => {
-                text.push_value(values.temperature, CELSIUS)
-            }
-            Column::Dots => text.push("..."),
-            _ => {}
+        if column == Column::Dots {
+            text.push("...");
+        } else if has_temperature && segments {
+            text.push("°C");
+        } else if has_temperature {
+            text.push_value(values.temperature, CELSIUS);
         }
-        self.draw_text(layout.width - layout.margin_x, TA_RIGHT, height, &text);
-        unsafe { GdiFlush() };
-        if self.colors.outlined > 0 {
-            self.add_outline();
+        self.draw_text(right, TA_RIGHT, height, &text);
+
+        if segments {
+            unsafe { GdiFlush() };
+            self.draw_segments(load_right - UNIT_WIDTH, values.load, 3, height);
+            if has_temperature {
+                self.draw_segments(right - UNIT_WIDTH, values.temperature, 2, height);
+            }
         }
 
+        let Colors {
+            label,
+            value,
+            accent,
+            ..
+        } = self.colors;
         let hot = values
             .temperature
             .is_some_and(|degrees| degrees >= HOT_TEMPERATURE);
-        let temperature = if hot { HOT } else { self.colors.value };
-        self.blend_text(temperature);
-        if self.look.theme == Theme::History {
-            self.draw_curve(curve, height);
-        } else {
-            self.draw_bar(values.load.unwrap_or(0), ROWS[row].hot_load, height);
+        let normal = if segments { accent } else { value };
+        let temperature = if hot { HOT } else { normal };
+        let columns = [
+            (self.scale(layout.bar_left), label),
+            (self.scale(load_right - UNIT_WIDTH), normal),
+            // The units of a digital display are printed beside it.
+            (
+                self.scale(load_right),
+                if segments { label } else { normal },
+            ),
+            (self.scale(right - UNIT_WIDTH), temperature),
+            (self.width, if segments { label } else { temperature }),
+        ];
+        self.blend_text(&columns);
+
+        let load = values.load.unwrap_or(0);
+        let hot = load >= ROWS[row].hot_load;
+        match layout.meter {
+            Meter::Bar => self.draw_bar(load, hot, height),
+            Meter::Curve => self.draw_curve(curve, height),
+            Meter::Blocks {
+                width,
+                height: block_height,
+                pitch,
+            } => self.draw_blocks(load, hot, height, (width, block_height, pitch)),
+            Meter::Dots => self.draw_dots(curve, height),
+        }
+        if layout.framed {
+            self.draw_frame(area.top, height);
         }
         if column == Column::Shield {
             self.draw_shield(height);
@@ -340,22 +506,117 @@ impl Painter {
 
     /// Draws the shapes of the letters: how much of a pixel they cover is its
     /// brightness.
-    fn draw_text(&self, x: i32, align: TEXT_ALIGN_OPTIONS, height: i32, text: &Text) {
+    fn draw_text(&mut self, x: i32, align: TEXT_ALIGN_OPTIONS, height: i32, text: &Text) {
+        let layout = self.layout();
         let units = text.units();
-        let (x, y) = (
-            self.scale(x),
-            (height - self.scale(self.layout().line_height)) / 2,
-        );
+        let x = self.scale(x);
+        if layout.digits == Digits::Blocks {
+            return self.draw_glyphs(x, align, height, units);
+        }
+        let y = (height - self.scale(layout.line_height)) / 2;
         unsafe {
             SetTextAlign(self.dc, align);
             TextOutW(self.dc, x, y, units.as_ptr(), units.len() as i32);
         }
     }
 
+    /// The same with the glyphs that are made of blocks.
+    fn draw_glyphs(&mut self, x: i32, align: TEXT_ALIGN_OPTIONS, height: i32, units: &[u16]) {
+        // From here on in 1/256 of a pixel, so that any size looks even.
+        let block = BLOCK * self.dpi * self.look.size as i32 * 256 / 9600;
+        let glyphs = units.iter().filter_map(|&unit| glyphs::glyph(unit));
+        let mut left = x * 256;
+        if align == TA_RIGHT {
+            let blocks: i32 = glyphs.clone().map(glyphs::advance).sum();
+            left -= (blocks - 1) * block;
+        }
+        left &= !0xff;
+        let top = ((height * 256 - glyphs::SIZE * block) / 2) & !0xff;
+        for glyph in glyphs {
+            for (y, line) in (0..).zip(glyph) {
+                for x in (0..glyphs::SIZE).filter(|x| line << x & 0x40 != 0) {
+                    let (x, y) = (left + x * block, top + y * block);
+                    self.add_shape((x, y, x + block, y + block), 0x100);
+                }
+            }
+            left += glyphs::advance(glyph) * block;
+        }
+    }
+
+    /// Draws a number with seven segments per digit. Those of the first
+    /// `places` digits from the right glow a little even when they are off.
+    fn draw_segments(&mut self, right: i32, value: Option<u8>, places: i32, height: i32) {
+        let [width, digit_height, thick, gap] = [11, 19, 3, 1].map(|pixels| self.scale(pixels));
+        let pitch = self.scale(15);
+        let top = (height - digit_height) / 2;
+        let middle = (digit_height - thick) / 2;
+        let half = (thick - gap) / 2;
+        let (upper, lower) = (
+            (gap, middle + half),
+            (middle + thick - half, digit_height - gap),
+        );
+        let (near, far) = ((0, thick), (width - thick, width));
+        let between = (thick, width - thick);
+        let shapes = [
+            (between, (0, thick)),
+            (far, upper),
+            (far, lower),
+            (between, (digit_height - thick, digit_height)),
+            (near, lower),
+            (near, upper),
+            (between, (middle, middle + thick)),
+        ];
+
+        let mut left = self.scale(right) - width;
+        let mut rest = value;
+        for place in 0..3 {
+            let lit = match rest {
+                Some(0) if place > 0 => 0,
+                Some(number) => glyphs::SEGMENTS[usize::from(number % 10)],
+                None if place == 0 => glyphs::DASH,
+                None => 0,
+            };
+            rest = rest.map(|number| number / 10);
+            for (segment, (x, y)) in shapes.into_iter().enumerate() {
+                let strength = match lit >> segment & 1 {
+                    1 => 0x100,
+                    _ if place < places => UNLIT,
+                    _ => continue,
+                };
+                let area = (left + x.0, top + y.0, left + x.1, top + y.1);
+                let (x0, y0, x1, y1) = area;
+                self.add_shape((x0 << 8, y0 << 8, x1 << 8, y1 << 8), strength);
+            }
+            left -= pitch;
+        }
+    }
+
+    /// Adds a rectangle to the shapes. Its edges (left, top, right, bottom) are
+    /// in 1/256 of a pixel, and a strength of 256 is solid.
+    fn add_shape(&mut self, (left, top, right, bottom): (i32, i32, i32, i32), strength: i32) {
+        let width = self.width;
+        let pixels = self.pixels();
+        for y in top >> 8..(bottom + 0xff) >> 8 {
+            for x in left >> 8..(right + 0xff) >> 8 {
+                let covered = (overlap(x, left, right) * overlap(y, top, bottom)) >> 8;
+                if let Some(pixel) = pixels.get_mut((y * width + x) as usize) {
+                    let shape = (*pixel & 0xff) + ((covered * strength) >> 8) as u32;
+                    *pixel = shape.min(0xff) * 0x01_0101;
+                }
+            }
+        }
+    }
+
     /// Adds an outline in the red part of the image: the letters, but wider.
     /// Drawing them in all directions with GDI would take many times as long.
     fn add_outline(&mut self) {
-        let reach = self.scale(1).max(1);
+        let steps = if self.colors.shadow {
+            let block = self.scale(BLOCK);
+            block..=block
+        } else {
+            let reach = self.scale(1).max(1);
+            -reach..=reach
+        };
         let width = self.width;
         let pixels = self.pixels();
         for index in 0..pixels.len() {
@@ -363,8 +624,8 @@ impl Painter {
             if letter == 0 {
                 continue;
             }
-            for y in -reach..=reach {
-                for x in -reach..=reach {
+            for y in steps.clone() {
+                for x in steps.clone() {
                     let near = index as i32 + y * width + x;
                     if let Some(pixel) = pixels.get_mut(near as usize)
                         && *pixel & 0xff_0000 < letter << 8
@@ -377,15 +638,16 @@ impl Painter {
     }
 
     /// Turns the shapes of the letters into coloured text on the background.
-    fn blend_text(&mut self, temperature: Pixel) {
-        let layout = self.layout();
-        let label_end = self.scale(layout.bar_left);
-        let load_end = self.scale(layout.load_right);
+    /// `columns` are the colours from left to right with where they end.
+    fn blend_text(&mut self, columns: &[(i32, Pixel)]) {
+        unsafe { GdiFlush() };
+        if self.colors.outlined > 0 {
+            self.add_outline();
+        }
         let Colors {
             background,
             outline,
             outlined,
-            label,
             value,
             ..
         } = self.colors;
@@ -397,11 +659,8 @@ impl Painter {
                 if shape == 0 {
                     continue;
                 }
-                let color = match x {
-                    _ if x < label_end => label,
-                    _ if x < load_end => value,
-                    _ => temperature,
-                };
+                let column = columns.iter().find(|&&(end, _)| x < end);
+                let color = column.map_or(value, |&(_, color)| color);
                 let letters = shape >> 8 & 0xff;
                 *pixel = if outlined > 0 {
                     let around = (shape >> 16 & 0xff) * outlined / 255;
@@ -414,28 +673,117 @@ impl Painter {
         }
     }
 
-    fn draw_bar(&mut self, load: u8, hot_load: u8, height: i32) {
-        let layout = self.layout();
-        let (left, right) = (self.scale(layout.bar_left), self.scale(layout.bar_right));
-        let split = left + (right - left) * i32::from(load.min(100)) / 100;
-        let bar_height = self.scale(BAR_HEIGHT);
-        let top = (height - bar_height) / 2 + self.scale(1);
-        let filled = if load >= hot_load {
+    /// Puts a colour over a rectangle (left, top, right, bottom).
+    fn fill(&mut self, (left, top, right, bottom): (i32, i32, i32, i32), color: Pixel, by: u32) {
+        let width = self.width;
+        let pixels = self.pixels();
+        for y in top..bottom {
+            for x in left..right {
+                if let Some(pixel) = pixels.get_mut((y * width + x) as usize) {
+                    *pixel = mix(*pixel, color, all(by));
+                }
+            }
+        }
+    }
+
+    /// The colour of a block or dot at this height: the tip is red, as on the
+    /// level meter of an amplifier.
+    fn level(&self, percent: i32) -> Pixel {
+        if percent > 80 {
             HOT
         } else {
             self.colors.accent
+        }
+    }
+
+    fn draw_bar(&mut self, load: u8, hot: bool, height: i32) {
+        let layout = self.layout();
+        let (left, right) = (self.scale(layout.bar_left), self.scale(layout.bar_right));
+        let split = left + (right - left) * i32::from(load.min(100)) / 100;
+        let top = (height - self.scale(BAR_HEIGHT)) / 2 + self.scale(1);
+        let bottom = top + self.scale(BAR_HEIGHT);
+        let color = if hot { HOT } else { self.colors.accent };
+        self.fill((left, top, split, bottom), color, 255);
+        self.fill((split, top, right, bottom), self.colors.value, TRACK);
+    }
+
+    fn draw_blocks(&mut self, load: u8, hot: bool, height: i32, block: (i32, i32, i32)) {
+        let layout = self.layout();
+        let (left, right) = (self.scale(layout.bar_left), self.scale(layout.bar_right));
+        let (width, pitch) = (self.scale(block.0), self.scale(block.2).max(2));
+        let top = (height - self.scale(block.1)) / 2;
+        let bottom = top + self.scale(block.1);
+        let count = (right - left) / pitch;
+        let lit = (count * i32::from(load) + 50) / 100;
+        for index in 0..count {
+            let x = left + index * pitch;
+            let (color, by) = match index {
+                _ if index >= lit => (self.colors.value, TRACK),
+                _ if hot => (HOT, 255),
+                _ => (self.level((index + 1) * 100 / count), 255),
+            };
+            self.fill((x, top, x + width, bottom), color, by);
+        }
+    }
+
+    /// One column of dots per second.
+    fn draw_dots(&mut self, curve: &Curve, height: i32) {
+        let layout = self.layout();
+        let (left, right) = (self.scale(layout.bar_left), self.scale(layout.bar_right));
+        let pitch = self.scale(3).max(2);
+        let size = pitch - self.scale(1).max(1);
+        let lines = self.scale(CURVE_HEIGHT) / pitch;
+        let bottom = (height + lines * pitch) / 2;
+        let columns = (right - left) / pitch;
+        for (column, load) in (0..columns).rev().zip(curve.0.iter().rev()) {
+            let lit = match *load {
+                UNKNOWN => 0,
+                load => ((lines * i32::from(load) + 50) / 100).max(1),
+            };
+            for line in 0..lines {
+                let (x, y) = (left + column * pitch, bottom - (line + 1) * pitch);
+                let (color, by) = if line < lit {
+                    (self.level((line + 1) * 100 / lines), 255)
+                } else {
+                    (self.colors.value, TRACK * 2 / 3)
+                };
+                self.fill((x, y, x + size, y + size), color, by);
+            }
+        }
+    }
+
+    /// Draws what of the frame lies in the `height` lines of the window from
+    /// `top` on, with a gap for the title.
+    fn draw_frame(&mut self, top: i32, height: i32) {
+        let size = self.size();
+        // In 1/16 of a pixel. The line runs along the edges of a box that is
+        // given by its centre and half of its size.
+        let fine = |pixels: i32| self.scale(pixels) * 16;
+        let (radius, half_line) = (fine(5), fine(1).max(16) / 2);
+        let edges = (fine(FRAME), size.cx * 16 - fine(FRAME));
+        let lines = (fine(FRAME_TOP), size.cy * 16 - fine(FRAME));
+        let distance = |at: i32, (start, end): (i32, i32)| {
+            (at * 16 + 8 - (start + end) / 2).abs() - (end - start) / 2 + half_line + radius
         };
-        let track = self.colors.value;
-        let width = self.width;
+        let title = self.scale(TITLE_LEFT - 5)..self.scale(TITLE_RIGHT + 5);
+        let (width, color) = (self.width, self.colors.value);
         let pixels = self.pixels();
-        for y in top..top + bar_height {
-            for x in left..right {
+        for y in 0..height {
+            let from_top = distance(top + y, lines);
+            for x in 0..width {
+                let from_side = distance(x, edges);
+                let from_line = match (from_side, from_top) {
+                    // Far inside, where most pixels are.
+                    (..0, ..0) => continue,
+                    (0.., 0..) => (from_side * from_side + from_top * from_top).isqrt(),
+                    _ => from_side.max(from_top),
+                } - radius;
+                let covered = (half_line + 8 - from_line.abs()).clamp(0, 16) as u32;
+                if top == 0 && title.contains(&x) {
+                    continue;
+                }
                 if let Some(pixel) = pixels.get_mut((y * width + x) as usize) {
-                    *pixel = if x < split {
-                        filled
-                    } else {
-                        mix(*pixel, track, all(TRACK))
-                    };
+                    *pixel = mix(*pixel, color, all(covered * 6));
                 }
             }
         }
@@ -463,10 +811,7 @@ impl Painter {
             let line = (from.min(to) - half_line, from.max(to) + half_line);
             let area = ((from + to) / 2, curve_height * 256);
             for y in 0..curve_height {
-                // How much of this pixel lies between two positions, up to 255.
-                let covered = |(start, end): (i32, i32)| {
-                    (end.min((y + 1) * 256) - start.max(y * 256)).clamp(0, 255) as u32
-                };
+                let covered = |(start, end)| overlap(y, start, end).min(255) as u32;
                 let index = (top + y) * width + left + x;
                 if let Some(pixel) = pixels.get_mut(index as usize) {
                     *pixel = mix(*pixel, accent, all(covered(line).max(covered(area) / 4)));
@@ -492,8 +837,14 @@ impl Painter {
     }
 }
 
-/// How strong the unfilled part of a bar is, out of 255.
+/// How strong the unfilled part of a meter is, out of 255.
 const TRACK: u32 = 36;
+/// How strong segments are that are off, out of 256.
+const UNLIT: i32 = 26;
+
+const TITLE: &str = "hestia";
+const TITLE_LEFT: i32 = 22;
+const TITLE_RIGHT: i32 = 68;
 
 fn colors(look: &Look) -> Colors {
     let solid = opaque(look.background);
@@ -504,27 +855,41 @@ fn colors(look: &Look) -> Colors {
         (opaque(rgb(36, 31, 27)), WHITE)
     };
     let accent = opaque(look.accent);
-    let label = if look.theme == Theme::Floating {
-        accent
-    } else {
+    let label = match look.theme {
+        Theme::Floating | Theme::Pixel => accent,
+        Theme::Terminal => value,
         // Labels step back, but less so the more there is to see behind them.
-        mix(solid, value, all(160 + (100 - look.opacity) * 9 / 10))
+        _ => mix(solid, value, all(160 + (100 - look.opacity) * 9 / 10)),
+    };
+    // Just for the looks, so it makes way when the letters need an outline.
+    let shadow = look.theme == Theme::Pixel && look.opacity == 100;
+    let outline = if shadow {
+        mix(solid, accent, all(96))
+    } else {
+        outline
     };
     // The less background there is, the more the letters need an outline.
     let see_through = ((100 - look.opacity) * 3).min(255);
     let (surface, outlined) = match look.theme {
         Theme::Glass => (mix(solid, WHITE, all(100)), see_through),
         Theme::Floating => (solid, 255),
+        Theme::Pixel if look.opacity == 100 => (solid, 255),
         _ => (solid, see_through),
     };
     Colors {
         background: mix(0, surface, all(look.opacity * 255 / 100)),
         outline,
         outlined,
+        shadow,
         label,
         value,
         accent,
     }
+}
+
+/// How much of a pixel lies between two positions, all in 1/256 of a pixel.
+fn overlap(pixel: i32, start: i32, end: i32) -> i32 {
+    (end.min((pixel + 1) * 256) - start.max(pixel * 256)).clamp(0, 256)
 }
 
 fn opaque(color: COLORREF) -> Pixel {

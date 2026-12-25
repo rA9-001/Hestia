@@ -2,6 +2,7 @@
 
 mod admin;
 mod cpu_temperature;
+mod glyphs;
 mod library;
 mod look;
 mod painter;
@@ -356,7 +357,7 @@ unsafe fn tick(window: HWND) {
         }
         APP.curves.set(curves);
         if APP.visible.get() {
-            let moving = APP.painter.borrow().look().theme == Theme::History;
+            let moving = APP.painter.borrow().moves();
             for row in (0..ROWS.len()).filter(|&row| moving || old[row] != new[row]) {
                 draw_row(row);
             }

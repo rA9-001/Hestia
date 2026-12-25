@@ -4,7 +4,7 @@
 > left home, took part in no quarrel, and simply kept watch over the fire.
 
 CPU, GPU and memory load, with the temperature of each processor, live, in one tiny window. One
-45 KB executable for Windows, no installer, no runtime. Also runs on Linux.
+51 KB executable for Windows, no installer, no runtime. Also runs on Linux.
 
 <img src="docs/hestia.png" alt="The Hestia window: one row each for CPU, GPU and RAM, with load and temperature" width="244">
 
@@ -31,9 +31,18 @@ The memory bar turns red from 90 %, a temperature from 85 °C.
 
 ## Looks
 
-<img src="docs/themes.png" alt="The four themes: Ember with bars, Glass see-through with a bright edge, Floating as outlined text without a window, History with curves" width="608">
+<img src="docs/themes.png" alt="The seven themes, Pixel in two colours" width="688">
 
-*Ember*, the default, *Glass*, *Floating* and *History*, which shows the last minute as curves.
+| Theme | |
+| --- | --- |
+| *Ember* | Bars on a solid background, the default |
+| *Glass* | See-through, with a bright edge |
+| *Floating* | Outlined numbers without a window around them |
+| *History* | The last minute as curves |
+| *Pixel* | Blocky digits and bars, as in an arcade game |
+| *Digital* | A seven-segment display, unlit segments included |
+| *Terminal* | Frame and dotted curves, as in [Ratatui](https://ratatui.rs) programs |
+
 All of them can be changed in the right-click menu:
 
 - **Accent colour** and **Background** — a few that go together, or any other through *Custom...*

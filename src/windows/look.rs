@@ -25,6 +25,12 @@ pub enum Theme {
     Floating,
     /// The last minute as curves instead of bars.
     History,
+    /// The blocky digits and bars of an arcade game.
+    Pixel,
+    /// A digital display with seven segments per digit.
+    Digital,
+    /// Frame and dotted curves, like the monitors that run in a terminal.
+    Terminal,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -38,11 +44,14 @@ pub struct Look {
     pub size: u32,
 }
 
-pub const THEMES: [(PCWSTR, Theme); 4] = [
+pub const THEMES: [(PCWSTR, Theme); 7] = [
     (w!("Ember"), Theme::Ember),
     (w!("Glass"), Theme::Glass),
     (w!("Floating"), Theme::Floating),
     (w!("History"), Theme::History),
+    (w!("Pixel"), Theme::Pixel),
+    (w!("Digital"), Theme::Digital),
+    (w!("Terminal"), Theme::Terminal),
 ];
 pub const ACCENTS: [(PCWSTR, COLORREF); 6] = [
     (w!("Ember"), rgb(242, 125, 48)),
@@ -101,9 +110,9 @@ impl Look {
     /// A theme brings the opacity that suits it, which can be changed afterwards.
     pub fn with_theme(self, theme: Theme) -> Self {
         let opacity = match theme {
-            Theme::Ember | Theme::History => 100,
             Theme::Glass => 40,
             Theme::Floating => 0,
+            _ => 100,
         };
         Self {
             theme,
